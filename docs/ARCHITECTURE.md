@@ -60,11 +60,11 @@ Workers do not run a TURN server. Another TURN implementation is not a drop-in b
 | Resource | Current bound |
 | --- | --- |
 | Tenant records | No count cap by default (unset/empty/`0`); optional safe positive integer cap counts disabled users and reserves an owner slot until binding; invalid config fails `503 / TENANT_CONFIG_INVALID` |
-| Device rows / active credential rows | 64 / 1,024 per tenant |
-| Used-refresh replay markers | 50,000 per tenant, expiring with original refresh TTL |
+| Active devices / total device records / active credential rows | 64 / 1,024 / 1,024 per tenant; revoked records cannot re-register their old identity |
+| Used-refresh recovery markers | 50,000 per tenant, expiring with the original refresh bearer |
 | Online peers / active links | 32 / 16 per tenant; global 256 peer/link ceilings |
 | Control / Relay frame ceiling | 64 KiB / 1 MiB |
-| Frame budget | 512 frames and 16 MiB per one-second window per connection |
+| Frame budget | 512 frames per second by default (`DSH_SERVER_MAX_FRAMES_PER_SEC`: 64–65,536) and 16 MiB per one-second window per connection; known retired-link frames have a separate bounded budget |
 | ICE candidates | 256 per connection |
 | TURN cache | Bounded shared memory cache; credential ownership includes authenticated tenant/device |
 

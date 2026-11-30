@@ -123,7 +123,13 @@ npx wrangler secret put TURN_KEY_API_TOKEN --config wrangler.local.jsonc
 
 The TURN API token can mint provider credentials: keep it out of vars, code, build output and logs. Credential issuance is tenant/connection scoped, but issued provider capabilities can outlive local device/cache revocation until provider expiry. Signing credentials is not proof of TURN data-channel connectivity. Realtime bandwidth is a separate quota/cost meter; see [operations](OPERATIONS.md).
 
-## 6. Deploy and verify
+## 6. Optional attention webhook
+
+Clients with `attention.signal.v1` can read the online Host's bounded attention digest without a webhook. For best-effort outbound notifications, explicitly set `DSH_SERVER_ATTENTION_WEBHOOK_TENANT` to exactly one tenant ID (or `legacy-owner`) and set `DSH_SERVER_ATTENTION_WEBHOOK_URL` as a runtime Secret. The URL must be HTTPS without userinfo or a fragment. An unset or invalid pair disables delivery. There is no global recipient or per-request destination.
+
+The callback sends the Host ID, display name and bounded digest in the upstream JSON format. Use a trusted endpoint for that tenant; the unsigned event is advisory, never an approval or proof of authorization. The Worker does not follow redirects and caps delivery time and concurrency. Failed, busy and backoff deliveries are not queued or retried durably. Session details stay in the authenticated encrypted channel.
+
+## 7. Deploy and verify
 
 ```bash
 npm run typecheck

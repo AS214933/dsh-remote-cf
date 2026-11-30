@@ -110,6 +110,37 @@ describe('routes that must keep working', () => {
   })
 })
 
+describe('strict REST request and response contract', () => {
+  it('validates decoded field names and UTF-8 before reaching the refresh RPC', async () => {
+    const refreshToken = vi.fn(async () => ({ ok: true, value: { accessToken: 'fixture', refreshToken: 'fixture' } }))
+    const env = makeEnv({ GATEWAY: { getByName: () => ({ refreshToken }) } as unknown as Env['GATEWAY'] })
+    const send = (body: BodyInit) => worker.fetch(new Request(`${PUBLIC_URL}/api/v1/auth/refresh`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json; charset=UTF-8' }, body,
+    }), env)
+    expect((await send('{"deviceId":"fixture","refreshToken":"one","\\u0072efreshToken":"two"}')).status).toBe(400)
+    expect((await send(new Uint8Array([0x7b, 0x22, 0xc3, 0x28, 0x22, 0x7d]))).status).toBe(400)
+    expect((await send(JSON.stringify({ deviceId: 'fixture', refreshToken: '测'.repeat(6000) }))).status).toBe(413)
+    expect(refreshToken).not.toHaveBeenCalled()
+    const valid = await send('{"deviceId":"fixture","refreshToken":"previous"}')
+    expect(valid.status).toBe(200)
+    expect(valid.headers.get('Cache-Control')).toBe('no-store')
+    expect(refreshToken).toHaveBeenCalledTimes(1)
+    expect(refreshToken).toHaveBeenCalledWith('fixture', 'previous')
+  })
+
+  it('adds PATCH only for explicitly allowlisted CORS clients', async () => {
+    const target = `${PUBLIC_URL}/api/v1/account/devices/fixture`
+    const env = makeEnv({ DSH_SERVER_ALLOWED_ORIGINS: 'https://app.example' })
+    const send = (origin: string) => worker.fetch(new Request(target, { method: 'OPTIONS',
+      headers: { Origin: origin, 'Access-Control-Request-Method': 'PATCH' },
+    }), env)
+    const allowed = await send('https://app.example')
+    expect(allowed.status).toBe(204)
+    expect(allowed.headers.get('Access-Control-Allow-Methods')).toContain('PATCH')
+    expect((await send('https://foreign.example')).status).toBe(403)
+  })
+})
+
 describe('connection setup uses one authenticated Gateway RPC per critical lookup', () => {
   it('preserves TURN response shape and forbids HTTP credential caching', async () => {
     const getIceServers = vi.fn(async () => ({ ok: true, value: [{ urls: 'turn:synthetic.example' }] }))
@@ -193,14 +224,17 @@ describe('register-owned-role', () => {
 })
 
 describe('close code semantics', () => {
-  it('uses 4003 for a replaced identity and 4001 otherwise', async () => {
+  it('uses 4003 for a replaced identity, 4001 for generic failures and 4009 for planned shutdown', async () => {
     // 4003 tells the client "another instance took over, do not reconnect" — the
-    // reference uses it so two instances do not fight. Every other reason is
+    // reference uses it so two instances do not fight. Every other failure is
     // retryable and must stay 4001, or a replacement puts both ends in a loop.
+    // A planned shutdown is a different event again: 4009 with the reason
+    // 'server shutdown', so a restart is not classified as a heartbeat failure.
     const { CLOSE_CODE_REPLACED } = await import('../src/gateway.js')
-    const { SERVER_SHUTDOWN_CLOSE_CODE } = await import('../src/protocol.js')
+    const { CONNECTION_FAILED_CLOSE_CODE, SERVER_SHUTDOWN_CLOSE_CODE } = await import('../src/protocol.js')
     expect(CLOSE_CODE_REPLACED).toBe(4003)
-    expect(SERVER_SHUTDOWN_CLOSE_CODE).toBe(4001)
+    expect(CONNECTION_FAILED_CLOSE_CODE).toBe(4001)
+    expect(SERVER_SHUTDOWN_CLOSE_CODE).toBe(4009)
   })
 })
 

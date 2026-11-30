@@ -29,10 +29,21 @@ vi.mock('../src/store.js', () => ({
     revokeDevice(tenant: string, id: string) { const row = this.getDevice(tenant, id); if (row) row.revoked = 1; this.deleteTokensFor(tenant, id) }
     renameDevice(tenant: string, id: string, name: string) { const row = this.getDevice(tenant, id); if (row) row.name = name }
     deleteTokensFor(tenant: string, id: string, preserveUsedRefresh = false) { for (const [digest, row] of this.storage.tokens) if (row.tenant_id === tenant && row.device_id === id && !(preserveUsedRefresh && row.kind === 'refresh' && row.used !== 0)) this.storage.tokens.delete(digest) }
-    markTokenUsed(digest: string) { const row = this.storage.tokens.get(digest); if (row) row.used = 1 }
-    purgeExpiredTokens() {}
-    countTokens(tenant: string) { return [...this.storage.tokens.values()].filter(row => row.tenant_id === tenant).length }
-    insertToken(digest: string, tenant: string, id: string, kind: string, expiry: number) { this.storage.tokens.set(digest, { tenant_id: tenant, device_id: id, kind, expires_at: expiry, used: 0 }) }
+    insertPair(tenant: string, id: string, pair: Pair) {
+      this.storage.tokens.set(pair.accessDigest, { tenant_id: tenant, device_id: id, kind: 'access', expires_at: pair.accessExpiresAt, used: 0 })
+      this.storage.tokens.set(pair.refreshDigest, { tenant_id: tenant, device_id: id, kind: 'refresh', expires_at: pair.refreshExpiresAt, used: 0 })
+    }
+    registerWithTokens(tenant: string, input: Record<string, unknown>, pair: Pair) {
+      this.upsertDevice(tenant, input)
+      this.deleteTokensFor(tenant, String(input.device_id))
+      this.insertPair(tenant, String(input.device_id), pair)
+    }
+    rotateRefresh(digest: string, tenant: string, id: string, nonce: string, pair: Pair) {
+      const row = this.storage.tokens.get(digest)!
+      Object.assign(row, { used: 1, recovery_nonce: nonce, recovery_access_expires_at: pair.accessExpiresAt, recovery_refresh_expires_at: pair.refreshExpiresAt })
+      this.deleteTokensFor(tenant, id, true)
+      this.insertPair(tenant, id, pair)
+    }
   },
 }))
 import { Gateway, MAX_TENANT_PEERS } from '../src/gateway.js'
@@ -43,6 +54,7 @@ const HOST_ONLY_B = '00000000-0000-4000-8000-000000000003'
 const CAPS = ['transport.relay', 'transport.p2p', 'transport.turn']
 type Device = { tenant_id: string; device_id: string; role: 'host' | 'client'; name: string; platform: string; identity_key: string; client_version: string; harness_version: null; revoked: number; last_seen_at: number }
 type Token = { tenant_id: string; device_id: string; kind: string; expires_at: number; used: number }
+type Pair = { accessDigest: string; refreshDigest: string; accessExpiresAt: number; refreshExpiresAt: number }
 type StateData = { tenants: Map<string, TenantPrincipal>; devices: Map<string, Device>; tokens: Map<string, Token> }
 class Socket {
   static OPEN = 1
@@ -123,21 +135,27 @@ describe('Gateway tenant isolation', () => {
     expect((await gateway.authenticateDevice(`tenant-b-${CLIENT}`)).ok).toBe(true)
   })
 
-  it('retains refresh tombstones and revokes only the replayed tenant, including racing reuse', async () => {
-    for (const racing of [false, true]) {
-      const f = await fixture(), gateway = f.wake(), raw = `synthetic-refresh-${racing}`
-      f.data.tokens.set(await sha256Hex(raw), { tenant_id: 'tenant-a', device_id: CLIENT, kind: 'refresh', used: 0, expires_at: Date.now() + 60_000 })
-      if (racing) {
-        const results = await Promise.all([gateway.refreshToken(CLIENT, raw), gateway.refreshToken(CLIENT, raw)])
-        expect(results.some(result => !result.ok)).toBe(true)
-      } else {
-        expect((await gateway.refreshToken(CLIENT, raw)).ok).toBe(true)
-        expect((await gateway.refreshToken(CLIENT, raw)).ok).toBe(false)
-      }
-      expect(f.data.devices.get(JSON.stringify(['tenant-a', CLIENT]))?.revoked).toBe(1)
-      expect(f.data.devices.get(JSON.stringify(['tenant-b', CLIENT]))?.revoked).toBe(0)
-      expect((await gateway.authenticateDevice(`tenant-b-${CLIENT}`)).ok).toBe(true)
-    }
+  it('recovers exactly one committed refresh under concurrent retries and stops at the next rotation', async () => {
+    const f = await fixture(), gateway = f.wake(), raw = 'synthetic-refresh'
+    f.data.tokens.set(await sha256Hex(raw), { tenant_id: 'tenant-a', device_id: CLIENT, kind: 'refresh', used: 0, expires_at: Date.now() + 60_000 })
+    const [result, retry] = await Promise.all([gateway.refreshToken(CLIENT, raw), gateway.refreshToken(CLIENT, raw)])
+    expect(result.ok).toBe(true)
+    expect(retry).toEqual(result)
+    if (!result.ok) return
+    expect(await f.wake().refreshToken(CLIENT, raw)).toEqual(result)
+    const next = await gateway.refreshToken(CLIENT, result.value.refreshToken)
+    expect(next.ok).toBe(true)
+    expect(await gateway.refreshToken(CLIENT, raw)).toMatchObject({ ok: false, code: 'AUTH_INVALID' })
+    if (next.ok) expect((await gateway.authenticateDevice(next.value.accessToken)).ok).toBe(true)
+    expect(f.data.devices.get(JSON.stringify(['tenant-a', CLIENT]))?.revoked).toBe(0)
+    expect((await gateway.authenticateDevice(`tenant-b-${CLIENT}`)).ok).toBe(true)
+  })
+
+  it('rejects pre-upgrade consumed refresh records without affecting the current device', async () => {
+    const f = await fixture(), gateway = f.wake(), raw = 'old-refresh'
+    f.data.tokens.set(await sha256Hex(raw), { tenant_id: 'tenant-a', device_id: CLIENT, kind: 'refresh', used: 1, expires_at: Date.now() + 60_000 })
+    expect(await gateway.refreshToken(CLIENT, raw)).toMatchObject({ ok: false, code: 'AUTH_INVALID' })
+    expect((await gateway.authenticateDevice(`tenant-a-${CLIENT}`)).ok).toBe(true)
   })
 
   it('keeps identical device IDs online independently, including after real handler link restore', async () => {

@@ -14,7 +14,7 @@ import { DEFAULT_LOCKOUT, RATE_LIMITS } from './config.js'
 import { assertConfigured, passwordLoginDisabled, verifyCredentials } from './auth.js'
 import { signSession, sha256Hex, verifySession, toBase64Url } from './crypto.js'
 import type { IceServer } from './turn.js'
-import { isDeviceId, isIdentityKey } from './protocol.js'
+import { isDeviceId, isIdentityKey, parseWireJsonObject, type AttentionDigest } from './protocol.js'
 import type { Result } from './result.js'
 import type { TenantPrincipal, TenantIdentity } from './store.js'
 import { corsHeaders, parseAllowedOrigins, preflightResponse } from './cors.js'
@@ -36,12 +36,13 @@ interface AuthenticatedDevice {
   tenantId: string; account: string; membershipId: string
   deviceId: string; role: 'host' | 'client'; name: string; platform: string
   identityKey: string; clientVersion: string; harnessVersion: string | null
-  revoked: boolean; lastSeenAt: number; online: boolean
+  revoked: boolean; lastSeenAt: number; online: boolean; attentionDigest?: AttentionDigest
 }
 interface DeviceSummary {
   tenantId: string; membershipId: string
   deviceId: string; role: string; name: string; platform: string; clientVersion: string
   identityKey: string; harnessVersion: string | null; lastSeenAt: number; online: boolean
+  attentionDigest?: AttentionDigest
 }
 interface LockoutState { locked: boolean; retryAfterMs: number }
 
@@ -70,7 +71,9 @@ export default {
     // return site so a new route cannot forget it.
     const withCors = (response: Response): Response => {
       const headers = corsHeaders(request, allowedOrigins)
-      if (headers === null) return response
+      // Browser WebSockets use the Origin guard, not CORS, and their 101
+      // response must retain the runtime's attached WebSocket.
+      if (headers === null || response.status === 101) return response
       const merged = new Response(response.body, response)
       for (const [name, value] of Object.entries(headers)) merged.headers.set(name, value)
       return merged
@@ -200,16 +203,26 @@ function mapError(error: unknown): Response {
 // ---------------------------------------------------------------------------
 
 async function readJson(request: Request): Promise<Record<string, unknown>> {
-  const type = request.headers.get('Content-Type') ?? ''
-  if (!type.toLowerCase().startsWith('application/json')) throw new ApiError('INVALID_MESSAGE', 415)
-  const text = await request.text()
-  if (text.length > JSON_LIMIT_BYTES) throw new ApiError('FRAME_TOO_LARGE', 413)
-  let parsed: unknown
-  try { parsed = JSON.parse(text) } catch { throw new ApiError('INVALID_MESSAGE', 400) }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+  const mime = request.headers.get('Content-Type')?.split(';')[0]?.trim().toLowerCase()
+  if (mime !== 'application/json') throw new ApiError('INVALID_MESSAGE', 415)
+  const reader = request.body?.getReader()
+  if (reader === undefined) throw new ApiError('INVALID_MESSAGE', 400)
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false })
+  let text = '', bytes = 0
+  try {
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      bytes += value.byteLength
+      if (bytes > JSON_LIMIT_BYTES) throw new ApiError('FRAME_TOO_LARGE', 413)
+      text += decoder.decode(value, { stream: true })
+    }
+    return parseWireJsonObject(text + decoder.decode())
+  } catch (error) {
+    void reader.cancel().catch(() => {})
+    if (error instanceof ApiError) throw error
     throw new ApiError('INVALID_MESSAGE', 400)
-  }
-  return parsed as Record<string, unknown>
+  } finally { reader.releaseLock() }
 }
 
 function requireString(source: Record<string, unknown>, key: string, max = 1024): string {
@@ -357,7 +370,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     const refreshToken = requireString(body, 'refreshToken', 4096)
     const issued = await callGateway<Result<TokenPair>>(env, 'refreshToken', [deviceId, refreshToken])
     if (!issued.ok) throw new ApiError(issued.code, issued.status)
-    return Response.json(issued.value)
+    return Response.json(issued.value, { headers: { 'Cache-Control': 'no-store' } })
   }
 
   if (method === 'DELETE' && path === '/api/v1/devices/self') {
@@ -366,26 +379,37 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     return Response.json({ status: 'revoked' })
   }
 
-  // Revoke any device of this account.
-  //
-  // The reference server has no such endpoint — a device can only revoke itself, and
-  // the account holder has no way to remove a device they no longer control. That is a
-  // real gap for an operator: a lost phone stays in the list forever and keeps a valid
-  // refresh token. This is account-scoped (`/account/`, session-authenticated) rather
-  // than device-scoped, so a device token cannot revoke its peers.
-  const revokeMatch = /^\/api\/v1\/account\/devices\/([^/]+)$/.exec(path)
-  if (method === 'DELETE' && revokeMatch !== null) {
+  // Account sessions may revoke their devices; device tokens cannot revoke peers.
+  const accountDeviceMatch = /^\/api\/v1\/account\/devices\/([^/]+)$/.exec(path)
+  if (method === 'DELETE' && accountDeviceMatch !== null) {
     const principal = await requireSession(request, env)
-    const target = decodeURIComponent(revokeMatch[1]!)
+    const target = decodeIdSegment(accountDeviceMatch[1]!)
+    if (target === null) throw new ApiError('DEVICE_NOT_FOUND', 404)
     const existing = await callGateway<DeviceSummary | null>(env, 'getDevice', [principal.tenantId, target])
     if (existing === null) throw new ApiError('DEVICE_NOT_FOUND', 404)
     await callGateway<void>(env, 'revokeDevice', [principal.tenantId, target])
     return Response.json({ status: 'revoked', deviceId: target })
   }
 
+  // Upstream mobile clients rename a Host using a client-device bearer, not
+  // an account session. The Gateway checks role and selects the tenant before writing.
+  if (method === 'PATCH' && accountDeviceMatch !== null) {
+    const target = decodeIdSegment(accountDeviceMatch[1]!)
+    if (target === null) throw new ApiError('DEVICE_NOT_FOUND', 404)
+    const authority = await requireSessionOrDevice(request, env)
+    const body = await readJson(request)
+    const name = normalizeDeviceName(requireString(body, 'name', 4096))
+    if (name === null) throw new ApiError('INVALID_MESSAGE', 400)
+    const renamed = await callGateway<Result<{ name: string }>>(env, 'renameDeviceAuthorized', [authority, target, name])
+    if (!renamed.ok) throw new ApiError(renamed.code, renamed.status)
+    // Upstream returns `{ name }` only. The client's `renameAccountDevice`
+    // compares that object exactly, so adding fields here would break it.
+    return Response.json({ name: renamed.value.name }, { headers: { 'Cache-Control': 'no-store' } })
+  }
+
   if (method === 'GET' && path === '/api/v1/me') {
     const device = await requireDevice(request, env)
-    return Response.json(descriptor(device))
+    return Response.json(descriptor(device), { headers: { 'Cache-Control': 'no-store' } })
   }
 
   if (method === 'GET' && path === '/api/v1/account/devices') {
@@ -402,10 +426,11 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
         online: device.online,
         lastSeenAt: device.lastSeenAt,
         membershipId: principal.membershipId,
+        ...(device.attentionDigest === undefined ? {} : { attentionDigest: device.attentionDigest }),
       })),
       serverUrl: env.DSH_SERVER_PUBLIC_URL,
       transport: 'webrtc',
-    })
+    }, { headers: { 'Cache-Control': 'no-store' } })
   }
 
   if (method === 'GET' && path === '/api/v1/devices') {
@@ -424,7 +449,7 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
           return rest
         }),
       nextCursor: null,
-    })
+    }, { headers: { 'Cache-Control': 'no-store' } })
   }
 
   if (method === 'GET' && path === '/api/v1/turn/credentials') {
@@ -459,8 +484,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (!result.ok) throw new ApiError(result.code, result.status)
     const full = descriptor(result.value)
     return Response.json(deviceMatch[2] !== undefined
-      ? { deviceId: full.deviceId, online: full.online, lastSeenAt: full.lastSeenAt }
-      : full)
+      ? { deviceId: full.deviceId, online: full.online, lastSeenAt: full.lastSeenAt,
+          ...(result.value.attentionDigest === undefined ? {} : { attentionDigest: result.value.attentionDigest }) }
+      : full, { headers: { 'Cache-Control': 'no-store' } })
   }
 
   throw new ApiError('METHOD_NOT_FOUND', 404)
@@ -532,21 +558,108 @@ async function login(request: Request, env: Env, client: string): Promise<Respon
   )
 }
 
-async function requireSession(request: Request, env: Env): Promise<TenantPrincipal> {
+/**
+ * Resolve an account session, or null when the request carries none.
+ *
+ * Non-throwing so a route that accepts *either* authority can try the session
+ * first and fall through to a device credential without catching exceptions.
+ * Every rejection below still means "no session": the caller decides whether
+ * that is a 401 for this endpoint or a reason to try the other authority.
+ */
+async function resolveSession(request: Request, env: Env): Promise<TenantPrincipal | null> {
   // A device bearer is not a session: mixing the two authorities would let a
   // paired device manage the whole account.
   const token = sessionCookie(request) ?? bearer(request)
-  if (token === null) throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
+  if (token === null) return null
   const session = await verifySession(sessionSecret(env), token)
   // Tenantless legacy sessions cannot select or claim an owner partition.
   if (session === null || session.v !== 2 || !session.tenantId || typeof session.issuer !== 'string' || typeof session.subject !== 'string') {
-    throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
+    return null
   }
   const principal = await callGateway<TenantPrincipal | null>(env, 'getTenant', [session.tenantId])
   if (principal === null || principal.issuer !== session.issuer || principal.subject !== session.subject) {
-    throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
+    return null
   }
   return principal
+}
+
+async function requireSession(request: Request, env: Env): Promise<TenantPrincipal> {
+  const principal = await resolveSession(request, env)
+  if (principal === null) throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
+  return principal
+}
+
+/**
+ * The authority selector handed to the Gateway for a device-management call.
+ *
+ * This is only a *selector*: the tenant is re-derived inside the Durable Object
+ * from the session or the device token, never read from the request. A caller
+ * therefore cannot name a tenant, and there is no window between the Worker's
+ * check and the write for the tenant to change underneath it.
+ */
+type DeviceAuthority =
+  | { kind: 'session'; tenantId: string }
+  | { kind: 'device'; accessToken: string }
+
+/**
+ * Resolve the authority for a route that accepts an account session *or* a
+ * paired device credential.
+ *
+ * The session is tried first on purpose. `requireSession` also accepts a
+ * bearer token, so evaluating the device branch first would be fine, but
+ * evaluating the session branch second would mean a request carrying no
+ * cookie at all still looks like a session attempt; trying the session first
+ * keeps "a real session wins" and makes the fallback the device token.
+ *
+ * Note this only *identifies* the credential. The role rules (a device source
+ * must be `client`) are enforced in the Durable Object, because judging them
+ * here would need a second round trip and would let the check and the write
+ * straddle a revoke.
+ */
+async function requireSessionOrDevice(request: Request, env: Env): Promise<DeviceAuthority> {
+  const principal = await resolveSession(request, env)
+  if (principal !== null) return { kind: 'session', tenantId: principal.tenantId }
+  const token = bearer(request)
+  if (token === null) throw new ApiError('ACCOUNT_AUTH_REQUIRED', 401)
+  return { kind: 'device', accessToken: token }
+}
+
+/**
+ * Decode one path segment, refusing anything that is not a single id.
+ *
+ * A percent-encoded slash would otherwise smuggle a second segment past the
+ * route regex (`%2F`), and malformed escapes make `decodeURIComponent` throw a
+ * `URIError` that the top-level handler would report as a 500. Both mean "no
+ * such device", so both return null and the caller answers 404.
+ */
+function decodeIdSegment(value: string): string | null {
+  let decoded: string
+  try { decoded = decodeURIComponent(value) } catch { return null }
+  if (decoded === '' || decoded.includes('/') || decoded.length > 128) return null
+  return decoded
+}
+
+/**
+ * Upstream's device-name rule, kept identical so a rename accepted by the
+ * reference server is accepted here and vice versa.
+ *
+ * The bound is **UTF-8 bytes, not characters**, and it is applied after
+ * trimming. That is why `'中'.repeat(43)` (129 bytes) is rejected while
+ * `'中'.repeat(42)` (126 bytes) is not — a `.length` check would wrongly accept
+ * 43 CJK characters, and a character-based `max(80)` would wrongly reject a
+ * long-but-legal emoji name. `packages/protocol` exports the same constant as
+ * `MAX_DEVICE_NAME_LENGTH = 128`; it is duplicated here because this Worker does
+ * not depend on the workspace package.
+ */
+const MAX_DEVICE_NAME_BYTES = 128
+
+function normalizeDeviceName(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (trimmed === '') return null
+  // `TextEncoder` rather than `Buffer.byteLength`: Workers has no `Buffer`, and
+  // this must run in the same runtime as production.
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_DEVICE_NAME_BYTES) return null
+  return trimmed
 }
 
 async function requireDevice(request: Request, env: Env): Promise<AuthenticatedDevice> {
@@ -604,7 +717,7 @@ async function registerDevice(
     ...(typeof harnessVersion === 'string' ? { harnessVersion } : {}),
   }])
   if (!issued.ok) throw new ApiError(issued.code, issued.status)
-  return Response.json(issued.value)
+  return Response.json(issued.value, { headers: { 'Cache-Control': 'no-store' } })
 }
 
 /**
@@ -619,7 +732,7 @@ async function registerDevice(
 function descriptor(device: {
   deviceId: string; role: string; name: string; platform: string; clientVersion: string
   identityKey: string; membershipId: string
-  harnessVersion?: string | null; online?: boolean; lastSeenAt?: number
+  harnessVersion?: string | null; online?: boolean; lastSeenAt?: number; attentionDigest?: AttentionDigest
 }): Record<string, unknown> {
   return {
     deviceId: device.deviceId,
@@ -632,6 +745,7 @@ function descriptor(device: {
     ...(device.harnessVersion != null ? { harnessVersion: device.harnessVersion } : {}),
     ...(device.online !== undefined ? { online: device.online } : {}),
     ...(device.lastSeenAt !== undefined ? { lastSeenAt: device.lastSeenAt } : {}),
+    ...(device.attentionDigest !== undefined ? { attentionDigest: device.attentionDigest } : {}),
   }
 }
 

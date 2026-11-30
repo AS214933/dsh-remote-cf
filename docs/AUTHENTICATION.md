@@ -55,10 +55,10 @@ Current startup checks still require `DSH_SERVER_PASSWORD` (at least 8 character
 | --- | --- | --- |
 | Signed v2 server session | Tenant account login/registration; 8 hours, with live tenant validation | Expiry, signing-key rotation and applicable tenant-registry state; deleting one browser cookie is not bearer revocation |
 | Device access token | Tenant-scoped device API/gateway authentication; 1 hour | Device/token revocation and expiry |
-| Device refresh token | Renew its tenant/device credentials; 30 days | Revocation, expiry and refresh-reuse detection |
+| Device refresh token | Renew its tenant/device credentials; 30 days | Device revocation, re-registration, expiry; one recoverable rotation per bearer |
 | Issued TURN credential | Provider allocation, configured TTL | Provider expiry/revocation; local cache deletion cannot retract a provider capability |
 
-Refresh replay retains a consumed-token marker and revokes only the matching device in that tenant. Async issuance checks credential generation so an old refresh cannot issue a successor after re-registration. This is separate from the lifetime of credentials already delivered to a client.
+A refresh commits the consumed marker and successor pair atomically. A retry with the previous bearer can recover the exact pair while the original bearer is unexpired and its immediate successor has not been used. Retrying does not extend either expiry. Legacy consumed tokens and older generations are refused without logging out the device. Recovery stores digests and a random nonce, not plaintext device credentials; the presented bearer is required to derive the pair. Re-registration or explicit device revocation clears its recovery records. Continue to serialize refresh in clients and do not share credentials between processes or machines.
 
 `POST /api/v1/auth/logout` clears the browser cookie; it is not global logout. Password/account-label/allowlist/IdP-session changes or the OIDC-only switch are not substitutes for tenant/device revocation or signing-key rotation. Assess the affected credential class and verify the intended revocation path. A session-key rotation does not revoke device or provider TURN credentials.
 

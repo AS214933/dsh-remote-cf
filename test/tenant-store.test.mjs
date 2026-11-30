@@ -51,7 +51,8 @@ describe('tenant store migration and identity binding', () => {
       harness_version: '1.2.3', revoked: 0, last_seen_at: 123, created_at: 456 })
     expect(store.getDevice(LEGACY_TENANT_ID, 'revoked-device').revoked).toBe(1)
     expect(store.findToken('retained-used-refresh')).toEqual({ digest: 'retained-used-refresh', tenant_id: LEGACY_TENANT_ID,
-      device_id: 'same-device', kind: 'refresh', expires_at: 9876543220000, used: 1 })
+      device_id: 'same-device', kind: 'refresh', expires_at: 9876543220000, used: 1,
+      recovery_nonce: null, recovery_access_expires_at: null, recovery_refresh_expires_at: null })
     expect(db.prepare('SELECT COUNT(*) n FROM archived_v1_devices').get().n).toBe(2)
     expect(db.prepare('SELECT COUNT(*) n FROM archived_v1_tokens').get().n).toBe(2)
     expect(db.prepare('SELECT value FROM unrelated').get().value).toBe('preserved')
@@ -63,7 +64,8 @@ describe('tenant store migration and identity binding', () => {
     store.setOAuthPkce('new-ticket', 'new-verifier')
     // A new wrapper represents an independently reconstructed DO SQL API.
     const afterWake = new Store(storage(db))
-    expect(afterWake.countDevices(LEGACY_TENANT_ID)).toBe(2)
+    expect(afterWake.countDevices(LEGACY_TENANT_ID)).toBe(1)
+    expect(afterWake.getDevice(LEGACY_TENANT_ID, 'revoked-device')?.revoked).toBe(1)
     expect(afterWake.countTokens(LEGACY_TENANT_ID)).toBe(1)
     expect(afterWake.findToken('retained-used-refresh')?.used).toBe(1)
     expect(afterWake.getOAuthSession('new-ticket').status).toBe('pending')
@@ -265,10 +267,51 @@ describe('tenant-scoped devices and tokens', () => {
     expect(store.countTokens(a.tenantId)).toBe(LIMITS.tokens); expect(store.countTokens(b.tenantId)).toBe(1)
   })
 
+  it('adds refresh recovery fields to a tenant v2 database without changing live tokens', () => {
+    const { store, database } = fixture(), a = store.resolveTenant(identity('a'), options)
+    store.upsertDevice(a.tenantId, device())
+    const expiry = Date.now() + 60_000
+    store.insertToken('current-refresh', a.tenantId, 'same-device', 'refresh', expiry)
+    store.insertToken('consumed-refresh', a.tenantId, 'same-device', 'refresh', expiry)
+    store.markTokenUsed('consumed-refresh')
+    for (const c of ['recovery_nonce', 'recovery_access_expires_at', 'recovery_refresh_expires_at']) database.db.exec(`ALTER TABLE tokens DROP COLUMN ${c}`)
+    const upgraded = new Store(storage(database.db))
+    expect(upgraded.findToken('current-refresh')).toMatchObject({ tenant_id: a.tenantId, expires_at: expiry, used: 0, recovery_nonce: null })
+    expect(upgraded.findToken('consumed-refresh')).toMatchObject({ used: 1, recovery_nonce: null })
+    expect(upgraded.getDevice(a.tenantId, 'same-device').revoked).toBe(0)
+  })
+
+  it('rolls back consumption and both token changes when successor insert fails', () => {
+    let inject = false, inserts = 0
+    const database = storage(undefined, query => inject && query.startsWith('INSERT INTO tokens') && ++inserts === 2)
+    const store = new Store(database), a = store.resolveTenant(identity('a'), options), b = store.resolveTenant(identity('b'), options)
+    for (const tenant of [a, b]) store.upsertDevice(tenant.tenantId, device())
+    const expiry = Date.now() + 60_000
+    store.insertToken('previous', a.tenantId, 'same-device', 'refresh', expiry)
+    store.insertToken('access', a.tenantId, 'same-device', 'access', expiry)
+    store.insertToken('other-tenant', b.tenantId, 'same-device', 'access', expiry)
+    const pair = { accessDigest: 'new-access', refreshDigest: 'new-refresh', accessExpiresAt: expiry, refreshExpiresAt: expiry }
+    inject = true
+    expect(() => store.rotateRefresh('previous', a.tenantId, 'same-device', 'synthetic-nonce', pair)).toThrow('synthetic SQL failure')
+    expect(store.findToken('previous')).toMatchObject({ used: 0, recovery_nonce: null })
+    expect(store.findToken('access')).not.toBeNull()
+    expect(store.findToken('new-access')).toBeNull()
+    expect(store.findToken('new-refresh')).toBeNull()
+    inject = false
+    store.rotateRefresh('previous', a.tenantId, 'same-device', 'synthetic-nonce', pair)
+    expect(store.findToken('previous')).toMatchObject({ used: 1, recovery_nonce: 'synthetic-nonce' })
+    expect(store.findToken('new-refresh')).toMatchObject({ used: 0, tenant_id: a.tenantId })
+    expect(store.findToken('other-tenant')).not.toBeNull()
+  })
+
   it('enforces per-tenant device limits without consuming another tenant capacity', () => {
     const { store } = fixture(), a = store.resolveTenant(identity('a'), options), b = store.resolveTenant(identity('b'), options)
     for (let index=0; index<LIMITS.devices; index++) store.upsertDevice(a.tenantId, device(`a-${index}`))
     expect(() => store.upsertDevice(a.tenantId, device('overflow'))).toThrow('RATE_LIMITED')
+    store.revokeDevice(a.tenantId, 'a-0')
+    expect(store.countDevices(a.tenantId)).toBe(LIMITS.devices - 1)
+    expect(store.upsertDevice(a.tenantId, device('replacement'))).toEqual({ created: true })
+    expect(() => store.upsertDevice(a.tenantId, device('a-0'))).toThrow('DEVICE_REVOKED')
     expect(store.upsertDevice(b.tenantId, device('first'))).toEqual({ created: true })
     expect(store.getDevice(b.tenantId, 'a-0')).toBeNull()
   })

@@ -1,11 +1,10 @@
 /**
  * Environment bindings for the Worker and its Durable Object.
  *
- * Single-account by design, matching the self-hosted reference server: one account
- * from the environment, no user table, no identity provider.
+ * OIDC tenants own independent device registries; the configured account is
+ * only the reserved legacy owner (and the optional password login account).
  *
- * The password and session secret must be set with `wrangler secret put` — plain
- * vars are readable in the dashboard and echoed by `wrangler deploy`.
+ * Sensitive bindings belong in Workers Secrets, not deployment vars.
  */
 export interface Env {
   /** The one account this deployment serves. Required. */
@@ -73,6 +72,11 @@ export interface Env {
   /** During owner enrollment, reject normal new OIDC sessions while existing device credentials continue. */
   readonly DSH_SERVER_IDENTITY_ENROLLMENT_ONLY?: string
 
+  /** Optional HTTPS destination. Use a Worker Secret, especially if the URL contains a token. */
+  readonly DSH_SERVER_ATTENTION_WEBHOOK_URL?: string
+  /** Optional: exactly one tenant may send notifications to that destination. */
+  readonly DSH_SERVER_ATTENTION_WEBHOOK_TENANT?: string
+
   // --- Cloudflare Realtime TURN (optional; Relay works without it) ---
   readonly TURN_KEY_ID?: string
   readonly TURN_KEY_API_TOKEN?: string
@@ -88,4 +92,6 @@ export interface Env {
   readonly DSH_SERVER_HELLO_TIMEOUT_MS?: string
   readonly DSH_SERVER_HEARTBEAT_INTERVAL_MS?: string
   readonly DSH_SERVER_HEARTBEAT_DISCONNECT_MS?: string
+  /** WebSocket frames/s per peer (64–65536, default 512). Byte ceilings are unchanged. */
+  readonly DSH_SERVER_MAX_FRAMES_PER_SEC?: string
 }

@@ -72,18 +72,19 @@ public enrollment link. Treat this as a one-time supervised operation, not signu
 
 ## Limits and shared fate
 
-Current bounds:64 device rows,1,024 active credential rows and50,000 used-refresh
-replay markers per tenant; used markers expire with their original refresh TTL
-and are separately bounded.32 online peers/16 links per tenant, with global256
+Current bounds: 64 active devices, 1,024 total device records (including revoked
+identity tombstones), 1,024 active credential rows and 50,000 used-refresh markers
+per tenant. Used markers expire with the corresponding bearer. 32 online peers
+and 16 links per tenant, with global 256
 peer/link ceilings. Global pre-auth sockets, SQL storage, event execution and
 Cloudflare quotas remain shared. These limits reduce accidental exhaustion but
 are not reserved per-user capacity or a usage-billing system.
 
-Refresh replay retains a consumed-token marker and revokes only that tenant's
-matching device. Async issuance validates a credential generation so an old
-refresh cannot mint a new pair after same-device re-registration. Issued TURN
-credentials are provider capabilities until expiration; revoking a local device
-cannot retroactively cancel already issued TURN credentials.
+Refresh retries can recover only the original, still-current successor for the
+same tenant and device. Older or unrecognized credentials fail without revoking
+an active device; re-registration or explicit revocation invalidates recovery.
+Issued TURN credentials are provider capabilities until expiration; revoking a
+local device cannot retroactively cancel already issued TURN credentials.
 
 ## Deployment and rollback gate
 

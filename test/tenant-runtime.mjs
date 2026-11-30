@@ -16,6 +16,7 @@ const runtime = new Miniflare(convertV4MiniflareOptions({ name: 'tenant-runtime-
   script: built.outputFiles[0].text, compatibilityDate: '2026-04-07', compatibilityFlags: ['nodejs_compat'],
   durableObjects: { GATEWAY: { className: 'Gateway', useSQLite: true } },
   bindings: { DSH_SERVER_ACCOUNT: 'legacy@example.com', DSH_SERVER_PASSWORD: 'synthetic-password', DSH_SERVER_PASSWORD_LOGIN: 'disabled',
+    DSH_SERVER_ALLOWED_ORIGINS: 'https://ui.example',
     DSH_SERVER_PUBLIC_URL: origin, SESSION_SECRET: 'tenant-runtime-session-secret-long-enough',
     LOGTO_ENDPOINT: endpoint, LOGTO_CLIENT_ID: app, LOGTO_CLIENT_SECRET: secret, DSH_SERVER_OIDC_ADMISSION: 'application',
     DSH_SERVER_MAX_TENANTS: '0', TURN_KEY_ID: 'synthetic-turn-key', TURN_KEY_API_TOKEN: 'synthetic-turn-token' },
@@ -95,12 +96,14 @@ async function register(principal, deviceId, role, name, identityKey = randomByt
   return { ...credentials, deviceId, role, identityKey, name }
 }
 async function connect(device) {
-  const upgrade = await runtime.dispatchFetch(`${origin}/ws/v1/connect`, { headers: { Upgrade: 'websocket' } })
+  const upgrade = await runtime.dispatchFetch(`${origin}/ws/v1/connect`, { headers: { Upgrade: 'websocket',
+    ...(device.role === 'client' ? { Origin: 'https://ui.example' } : {}) } })
   assert.equal(upgrade.status, 101)
   const peer = wire(upgrade.webSocket); sockets.push(peer.socket)
   peer.send('hello', { deviceId: device.deviceId, role: device.role, accessToken: device.accessToken,
-    protocols: [1], capabilities: ['transport.relay', 'transport.p2p', 'transport.turn'], clientVersion: '0.6.3' })
-  await peer.next('hello.ack')
+    protocols: [1], capabilities: ['transport.relay', 'transport.p2p', 'transport.turn', ...(device.role === 'host' ? ['attention.signal.v1'] : [])], clientVersion: '0.6.3' })
+  const { payload } = await peer.next('hello.ack')
+  assert.equal(payload.capabilities.includes('attention.signal.v1'), device.role === 'host')
   return { ...device, ...peer }
 }
 const evict = () => runtime.unsafeEvictDurableObject('tenant-runtime-test', 'Gateway', { name: 'gateway', webSockets: 'hibernate' })
@@ -153,6 +156,18 @@ try {
   const scopedB = await json(`/api/v1/devices/${sharedHost}`, bc.accessToken)
   assert.equal(scopedA.name, 'a-host'); assert.equal(scopedB.name, 'b-host')
   assert.equal(scopedA.online, true); assert.equal(scopedB.online, true)
+  const digest = { revision: 3, pendingApprovals: 1, pendingQuestions: 0, runningSessions: 1, completedUnread: 0,
+    urgentKind: 'approval_needed', urgency: 'critical', attentionToken: 'a'.repeat(32), updatedAt: Date.now() }
+  ah.send('host.attention.signal', { digest })
+  ah.send('ping', { nonce: 'signal-barrier' }); await ah.next('pong')
+  await evict()
+  ah.send('host.attention.signal', { digest: { ...digest, revision: 2, pendingApprovals: 0 } })
+  ah.send('ping', { nonce: 'signal-stale-barrier' }); await ah.next('pong')
+  assert.deepEqual((await json('/api/v1/devices', ac.accessToken)).items[0].attentionDigest, digest)
+  assert.deepEqual((await json(`/api/v1/devices/${sharedHost}/presence`, ac.accessToken)).attentionDigest, digest)
+  assert.equal((await json(`/api/v1/devices/${sharedHost}`, bc.accessToken)).attentionDigest, undefined)
+  assert.equal((await json('/api/v1/account/devices', b.token)).items.some(row => row.attentionDigest), false)
+  console.log('PASS: attention digest is monotonic across hibernation and confined to the authenticated tenant')
   ac.send('signal.offer', { connectionId: aLink, targetDeviceId: sharedHost, sdp: 'a-only-sdp' })
   assert.equal((await ah.next('signal.offer')).payload.sdp, 'a-only-sdp')
   bc.send('signal.offer', { connectionId: bLink, targetDeviceId: sharedHost, sdp: 'b-only-sdp' })
@@ -164,6 +179,8 @@ try {
     host.send('secure.handshake', { connectionId: id, targetDeviceId: sharedClient, step: 2, data: 'AAAA' }); await client.next('secure.handshake')
   }
   await evict()
+  assert.ok((await json(`/api/v1/turn/credentials?connection_id=${aLink}`, ac.accessToken)).iceServers.length,
+    'ready WebRTC-capable link permits authenticated in-band upgrade')
   ac.send('relay', { connectionId: aLink, targetDeviceId: sharedHost, counter: 1, ciphertext: 'AAAA' })
   assert.equal((await ah.next('relay')).payload.connectionId, aLink)
   bc.send('relay', { connectionId: bLink, targetDeviceId: sharedHost, counter: 1, ciphertext: 'BBBB' })
@@ -178,10 +195,34 @@ try {
   assert.equal((await bh.next('relay')).payload.counter, 2)
   await json(`/api/v1/devices/${sharedHost}/name?tenantId=${b.tenantId}`, a.token, 'POST', { tenantId: b.tenantId, name: 'a-renamed' })
   assert.equal((await json(`/api/v1/devices/${sharedHost}`, bClient.accessToken)).name, 'b-host')
+  assert.deepEqual(await json(`/api/v1/account/devices/${sharedHost}`, ac.accessToken, 'PATCH', { name: ' 新名字 ' }), { name: '新名字' })
+  assert.equal((await json(`/api/v1/devices/${sharedHost}`, ac.accessToken)).name, '新名字')
+  await json(`/api/v1/account/devices/${bOnly}`, ac.accessToken, 'PATCH', { name: 'not ours' }, 404)
+  await json(`/api/v1/account/devices/${sharedHost}`, ah.accessToken, 'PATCH', { name: 'not a client' }, 403)
+  await json(`/api/v1/account/devices/${sharedHost}`, ac.accessToken, 'DELETE', undefined, 401)
   await json(`/api/v1/account/devices/${sharedHost}`, a.token, 'DELETE')
   assert.equal((await json(`/api/v1/devices/${sharedHost}`, bClient.accessToken)).name, 'b-host')
   assert.equal((await json('/api/v1/me', bClient.accessToken)).deviceId, sharedClient)
+  await json(`/api/v1/devices/${sharedHost}`, ac.accessToken, 'GET', undefined, 404)
   console.log('PASS: real workerd two OIDC tenants, same device IDs/different keys, scoped registry/membership/list/peer/rename/revoke/TURN, isolated WS links/signaling/Relay across hibernation')
+
+  const refresh = (refreshToken, deviceId = sharedClient, status = 200) => json('/api/v1/auth/refresh', null, 'POST', { deviceId, refreshToken }, status)
+  const [pair, concurrent] = await Promise.all([refresh(ac.refreshToken), refresh(ac.refreshToken)])
+  assert.equal(pair.refreshToken === ac.refreshToken, false)
+  assert.equal(pair.accessToken === concurrent.accessToken && pair.refreshToken === concurrent.refreshToken, true)
+  assert.equal(pair.accessTokenExpiresAt, concurrent.accessTokenExpiresAt)
+  assert.equal(pair.refreshTokenExpiresAt, concurrent.refreshTokenExpiresAt)
+  await evict()
+  const ignoredResponse = await refresh(ac.refreshToken)
+  assert.equal(pair.accessToken === ignoredResponse.accessToken && pair.refreshToken === ignoredResponse.refreshToken, true)
+  const latest = await refresh(pair.refreshToken)
+  await refresh(ac.refreshToken, sharedClient, 401)
+  await refresh(latest.refreshToken, sharedHost, 401)
+  assert.equal((await json('/api/v1/me', latest.accessToken)).deviceId, sharedClient)
+  assert.equal((await json('/api/v1/me', bc.accessToken)).deviceId, sharedClient)
+  await json('/api/v1/devices/self', latest.accessToken, 'DELETE')
+  await refresh(latest.refreshToken, sharedClient, 401)
+  console.log('PASS: real workerd refresh single rotation, identical lost-response retry across hibernation, tenant isolation, and explicit revoke')
 } finally {
   for (const socket of sockets) { try { socket.close(1000, 'test complete') } catch {} }
   await runtime.dispose()

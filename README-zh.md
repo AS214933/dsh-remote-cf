@@ -15,6 +15,7 @@ DSH Remote 服务端的 Cloudflare Workers 实现：REST 认证与设备 API、�
 | [认证](docs/AUTHENTICATION.md) | Logto OIDC、仅 OIDC、旧所有者密码回退与撤销边界 |
 | [架构](docs/ARCHITECTURE.md) | 逻辑租户边界、共享 Gateway、传输、存储与限制 |
 | [测试](docs/TESTING.md) | 隔离单元／workerd 检查，以及旧版在线诊断脚本的边界 |
+| [上游同步](docs/UPSTREAM-SYNC.md) | 对照的自部署 Server 版本、移植范围与 Workers 差异 |
 | [建连耗时](docs/CONNECTION-LATENCY.md) | 服务端 RPC 合并与有界 TURN 凭据复用 |
 | [运维](docs/OPERATIONS.md) | 平台额度、单 Gateway／每用户部署估算和 Git 自动部署 |
 | [公开发布](docs/PUBLICATION.md) | 仓库公开前准备与发布卫生 |

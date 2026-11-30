@@ -15,6 +15,7 @@ A Cloudflare Workers implementation of the DSH Remote server: REST authenticatio
 | [Authentication](docs/AUTHENTICATION.md) | Logto OIDC, OIDC-only mode, legacy-owner password fallback and revocation |
 | [Architecture](docs/ARCHITECTURE.md) | Logical tenant boundary, shared Gateway, transports, storage and limits |
 | [Testing](docs/TESTING.md) | Isolated unit/workerd checks and boundaries of legacy live diagnostics |
+| [Upstream sync](docs/UPSTREAM-SYNC.md) | Pinned self-hosted Server updates and Workers-specific differences |
 | [Connection latency](docs/CONNECTION-LATENCY.md) | Server-side RPC reduction and bounded TURN credential reuse |
 | [Operations](docs/OPERATIONS.md) | Platform costs, singleton-versus-per-user estimates and Git deployment |
 | [Publication](docs/PUBLICATION.md) | Public-repository preparation and release hygiene |

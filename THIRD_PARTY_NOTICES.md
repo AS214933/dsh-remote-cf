@@ -6,7 +6,7 @@ This is an independent Cloudflare Workers port of the DSH Remote server/protocol
 not an upstream-endorsed release. Canonical project:
 https://github.com/liguobao/ds-harness-remote . The compatibility reference fork is
 https://github.com/AS214933/ds-harness-remote . Reference checkouts used during
-implementation included revisions `eb5297b` and `d37678ee`; protocol compatibility
+implementation included revisions `eb5297b`, `d37678ee` and canonical main `201f1e6d` (see [upstream sync](docs/UPSTREAM-SYNC.md)); protocol compatibility
 is tested within the documented limits, not guaranteed for every upstream release.
 
 Retain the upstream notice for upstream-derived portions and the separate port

@@ -27,6 +27,10 @@ function normalize(value: unknown, range: { min: number; max: number; fallback: 
   return candidate
 }
 
+export function resolveFrameLimit(env: Env): number {
+  return normalize(env.DSH_SERVER_MAX_FRAMES_PER_SEC, { min: 64, max: 65_536, fallback: 512 })
+}
+
 export function resolveTiming(env: Env): TimingConfig {
   const heartbeatIntervalMs = normalize(env.DSH_SERVER_HEARTBEAT_INTERVAL_MS, HEARTBEAT_INTERVAL)
   const minimum = heartbeatIntervalMs * DISCONNECT_MIN_FACTOR

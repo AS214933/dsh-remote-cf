@@ -127,26 +127,16 @@ async function main() {
   check('refresh returns a new pair', refreshed.status === 200, `got ${refreshed.status}`)
   check('refresh rotated the access token', refreshed.data?.accessToken !== host.data.accessToken)
 
-  const replay = await post('/api/v1/auth/refresh', {
-    deviceId: hostId, refreshToken: host.data.refreshToken,
-  })
-  check('replaying the old refresh token is refused', replay.status === 401, `got ${replay.status}`)
+  const recovered = await post('/api/v1/auth/refresh', { deviceId: hostId, refreshToken: host.data.refreshToken })
+  check('retry recovers the same pair', recovered.status === 200
+    && recovered.data?.accessToken === refreshed.data?.accessToken && recovered.data?.refreshToken === refreshed.data?.refreshToken)
+  const current = await post('/api/v1/auth/refresh', { deviceId: hostId, refreshToken: recovered.data.refreshToken })
+  check('the recovered successor rotates normally', current.status === 200)
+  const previous = await post('/api/v1/auth/refresh', { deviceId: hostId, refreshToken: host.data.refreshToken })
+  check('an older generation is refused without revoking the device', previous.status === 401)
 
   console.log('\n=== websocket handshake ===')
-  // A fresh token: the replay above revoked the device, so register again.
-  const wsDeviceId = ulid()
-  const host2 = await post('/api/v1/devices/register', {
-    v: 1,
-    device: {
-      deviceId: wsDeviceId, name: 'ws-host', role: 'host', platform: 'linux',
-      identityKey: identityKey(), clientVersion: '0.4.15',
-    },
-  }, sessionHeaders)
-  check('re-register after revoke works', host2.status === 200, `got ${host2.status}`)
-
-  // The hello must name the same device the token was issued for; the server
-  // cross-checks that, so a mismatch here would (correctly) be refused.
-  const wsResult = await wsHandshake(host2.data.accessToken, wsDeviceId)
+  const wsResult = await wsHandshake(current.data.accessToken, hostId)
   check('websocket upgrade succeeds', wsResult.upgraded, wsResult.detail)
   check('hello.ack is received', wsResult.acked, wsResult.detail)
   check('hello.ack advertises the heartbeat', wsResult.heartbeatAdvertised, wsResult.detail)

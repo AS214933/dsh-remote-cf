@@ -41,6 +41,16 @@ export async function hmacSha256(secret: string, message: string): Promise<Array
   return crypto.subtle.sign('HMAC', await hmacKey(secret), encoder.encode(message))
 }
 
+/** Reconstruct just one rotation's successor; a copy of SQLite has no HMAC key. */
+export async function deriveRefreshSuccessor(previousBearer: string, tenantId: string, deviceId: string, nonce: string) {
+  const key = await hmacKey(previousBearer)
+  const derive = async (kind: 'access' | 'refresh') => toBase64Url(await crypto.subtle.sign(
+    'HMAC', key, encoder.encode(JSON.stringify(['dsh-remote-cf/refresh/v1', tenantId, deviceId, nonce, kind])),
+  ))
+  const [accessToken, refreshToken] = await Promise.all([derive('access'), derive('refresh')])
+  return { accessToken, refreshToken }
+}
+
 /** Compare two byte strings without an early exit that leaks length. */
 export function timingSafeEqualBytes(left: Uint8Array, right: Uint8Array): boolean {
   if (left.length !== right.length) return false

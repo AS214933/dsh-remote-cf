@@ -132,7 +132,15 @@ describe('Gateway hibernation and replacement lifecycle', () => {
     gateway = f.wake()
     await f.message(gateway, f.sockets[0]!, 'secure.handshake', { connectionId: id, targetDeviceId: CLIENT, step: 2, data: 'AAAA' })
     expect(f.sockets[1]!.frames.at(-1)?.type).toBe('secure.handshake')
-    expect(await gateway.authorizeTurn(TENANT, CLIENT, id)).toBe(false)
+    expect(await gateway.authorizeTurn(TENANT, CLIENT, id)).toBe(true)
+  })
+
+  it('rejects TURN on a ready link that did not negotiate WebRTC', async () => {
+    const f = fixture(), gateway = f.wake()
+    await f.message(gateway, f.sockets[1]!, 'connect.request', { hostDeviceId: HOST, preferredTransports: ['relay'] })
+    const id = f.sockets[0]!.frames.at(-1)!.payload.connectionId as string
+    await readyLink(f, gateway, id)
+    expect(await f.wake().authorizeTurn(TENANT, CLIENT, id)).toBe(false)
   })
 
   it('prefetches both peer credentials concurrently without blocking acceptance, then reuses the host result', async () => {
@@ -158,7 +166,7 @@ describe('Gateway hibernation and replacement lifecycle', () => {
   })
 
   it('rechecks token, revocation and link lifecycle after credential issuance yields', async () => {
-    const cases = ['revoked', 'token-expired', 'token-rotated', 'closed', 'ready', 'deadline', 'replacement'] as const
+    const cases = ['revoked', 'token-expired', 'token-rotated', 'closed', 'deadline', 'replacement'] as const
     for (const scenario of cases) {
       let finish!: () => void
       const pending = new Promise<void>(resolve => { finish = resolve })
@@ -174,7 +182,6 @@ describe('Gateway hibernation and replacement lifecycle', () => {
       if (scenario === 'token-expired') f.storage.token!.expires_at = Date.now() - 1
       if (scenario === 'token-rotated') f.storage.token = null
       if (scenario === 'closed') f.sockets[0]!.readyState = Socket.CLOSED
-      if (scenario === 'ready') await readyLinkAfterAccept(f, gateway, id)
       if (scenario === 'deadline') {
         const links = (gateway as unknown as { links: Map<string, { created: number }> }).links
         links.get(id)!.created = Date.now() - 30_001
@@ -209,8 +216,10 @@ describe('Gateway hibernation and replacement lifecycle', () => {
     expect(f.sockets[0]!.frames.filter(frame => frame.type === 'relay')).toHaveLength(count)
     expect(f.sockets[1]!.frames.at(-1)).toMatchObject({ type: 'error', payload: { code: 'INVALID_MESSAGE', connectionId: id } })
     gateway = f.wake()
+    const before = f.sockets[1]!.frames.length
     await f.message(gateway, f.sockets[1]!, 'relay', { ...payload, counter: 8 })
-    expect(f.sockets[1]!.frames.at(-1)?.payload.code).toBe('CONNECTION_NOT_FOUND')
+    expect(f.sockets[1]!.frames).toHaveLength(before)
+    expect(f.sockets[0]!.frames.filter(frame => frame.type === 'relay')).toHaveLength(count)
   })
 
   it('ignores a delayed error from a replaced socket instead of closing its successor', async () => {
@@ -299,6 +308,24 @@ describe('Gateway hibernation and replacement lifecycle', () => {
       expect(f.sockets[0]!.closes).toEqual([])
     }
     expect(f.sockets[0]!.frames.filter(frame => frame.type === 'ping')).toHaveLength(4)
+  })
+
+  it('credits a delayed first pong after the second ping and an object wake', async () => {
+    vi.useFakeTimers()
+    const start = Date.now(), host = peer(HOST, 'host', { nextPingAt: start })
+    const f = fixture([host])
+    await f.wake().alarm()
+    const first = host.frames.at(-1)!.payload.nonce
+    vi.setSystemTime(start + 25_000)
+    await f.wake().alarm()
+    const second = host.frames.at(-1)!.payload.nonce
+    expect(second).not.toBe(first)
+    vi.setSystemTime(start + 30_000)
+    await f.message(f.wake(), host, 'pong', { nonce: first })
+    expect(host.deserializeAttachment()).toMatchObject({ lastPong: start + 30_000, pendingNonces: [second] })
+    vi.setSystemTime(start + 75_001)
+    await f.wake().alarm()
+    expect(host.closes).toEqual([])
   })
 
   it('expires unauthenticated sockets instead of leaking the connection quota', async () => {

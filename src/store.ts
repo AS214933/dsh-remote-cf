@@ -45,6 +45,22 @@ export interface TokenRow extends Record<string, SqlStorageValue> {
   kind: 'access' | 'refresh'
   expires_at: number
   used: number
+  recovery_nonce: string | null
+  recovery_access_expires_at: number | null
+  recovery_refresh_expires_at: number | null
+}
+
+interface RefreshRecovery {
+  nonce: string
+  accessExpiresAt: number
+  refreshExpiresAt: number
+}
+
+interface TokenPairDigests {
+  accessDigest: string
+  refreshDigest: string
+  accessExpiresAt: number
+  refreshExpiresAt: number
 }
 
 /** Explicit registration fields; do not inherit DeviceRow's SQL index signature. */
@@ -82,6 +98,8 @@ const TENANT_SCHEMA_VERSION = 2
 
 export const LIMITS = {
   devices: 64,
+  // Revoking frees an active slot, but keep a separate bound for persistent identity tombstones.
+  deviceRecords: 1024,
   tokens: 1024,
   /** Thirty-day replay markers are separately bounded; never evict a live marker to permit unsafe reuse. */
   refreshTombstones: 50_000,
@@ -124,7 +142,10 @@ const SCHEMA = [
     device_id  TEXT NOT NULL,
     kind       TEXT NOT NULL CHECK (kind IN ('access','refresh')),
     expires_at INTEGER NOT NULL,
-    used       INTEGER NOT NULL DEFAULT 0
+    used       INTEGER NOT NULL DEFAULT 0,
+    recovery_nonce TEXT,
+    recovery_access_expires_at INTEGER,
+    recovery_refresh_expires_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS tokens_tenant_device ON tokens(tenant_id, device_id)`,
   `CREATE INDEX IF NOT EXISTS tokens_expiry_v2 ON tokens(expires_at)`,
@@ -179,6 +200,15 @@ export class Store {
     return this.sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().some(row => row.name === column)
   }
 
+  /** Additive to tenant schema v2: old rows and already issued tokens stay valid. */
+  private initializeRefreshRecovery(): void {
+    for (const [column, type] of [
+      ['recovery_nonce', 'TEXT'], ['recovery_access_expires_at', 'INTEGER'], ['recovery_refresh_expires_at', 'INTEGER'],
+    ] as const) {
+      if (!this.hasColumn('tokens', column)) this.sql.exec(`ALTER TABLE tokens ADD COLUMN ${column} ${type}`)
+    }
+  }
+
   /** One atomic migration; old device/token rows remain in private backup tables. */
   private initializeSchema(): void {
     this.sql.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)')
@@ -201,6 +231,7 @@ export class Store {
       this.sql.exec('DROP TABLE oauth_sessions')
     }
     for (const statement of SCHEMA) this.sql.exec(statement)
+    this.initializeRefreshRecovery()
     this.sql.exec(
       "INSERT OR IGNORE INTO tenants (tenant_id, account, membership_id, issuer, subject, active, created_at) VALUES (?, '', '', '', '', 1, ?)",
       LEGACY_TENANT_ID, Date.now(),
@@ -314,7 +345,7 @@ export class Store {
   }
 
   countDevices(tenantId: string): number {
-    return this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices WHERE tenant_id = ?', tenantId).toArray()[0]?.n ?? 0
+    return this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices WHERE tenant_id = ? AND revoked = 0', tenantId).toArray()[0]?.n ?? 0
   }
 
   upsertDevice(tenantId: string, input: DeviceInput): { created: boolean } {
@@ -329,7 +360,8 @@ export class Store {
       )
       return { created: false }
     }
-    if (this.countDevices(tenantId) >= LIMITS.devices) throw new StoreError('RATE_LIMITED', 429)
+    const retained = this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM devices WHERE tenant_id = ?', tenantId).toArray()[0]?.n ?? 0
+    if (this.countDevices(tenantId) >= LIMITS.devices || retained >= LIMITS.deviceRecords) throw new StoreError('RATE_LIMITED', 429)
     this.sql.exec(
       `INSERT INTO devices (tenant_id, device_id, role, name, platform, identity_key, client_version,
         harness_version, revoked, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
@@ -378,12 +410,42 @@ export class Store {
       digest, tenantId, deviceId, kind, expiresAt)
   }
 
-  markTokenUsed(digest: string): void {
+  markTokenUsed(digest: string, recovery?: RefreshRecovery): void {
     const row = this.findToken(digest)
-    if (row === null || row.used !== 0) throw new StoreError('AUTH_INVALID', 401)
+    if (row === null || row.kind !== 'refresh' || row.used !== 0) throw new StoreError('AUTH_INVALID', 401)
     const retained = this.sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM tokens WHERE tenant_id = ? AND used <> 0', row.tenant_id).toArray()[0]?.n ?? 0
     if (retained >= LIMITS.refreshTombstones) throw new StoreError('RATE_LIMITED', 429)
-    this.sql.exec('UPDATE tokens SET used = 1 WHERE digest = ?', digest)
+    this.sql.exec('UPDATE tokens SET used = 1, recovery_nonce = ?, recovery_access_expires_at = ?, recovery_refresh_expires_at = ? WHERE digest = ?',
+      recovery?.nonce ?? null, recovery?.accessExpiresAt ?? null, recovery?.refreshExpiresAt ?? null, digest)
+  }
+
+  private insertPair(tenantId: string, deviceId: string, pair: TokenPairDigests): void {
+    this.insertToken(pair.accessDigest, tenantId, deviceId, 'access', pair.accessExpiresAt)
+    this.insertToken(pair.refreshDigest, tenantId, deviceId, 'refresh', pair.refreshExpiresAt)
+  }
+
+  registerWithTokens(tenantId: string, device: DeviceInput, pair: TokenPairDigests): void {
+    this.storage.transactionSync(() => {
+      this.purgeExpiredTokens()
+      const { created } = this.upsertDevice(tenantId, device)
+      this.deleteTokensFor(tenantId, device.device_id)
+      this.insertPair(tenantId, device.device_id, pair)
+      if (created) this.touchDevice(tenantId, device.device_id)
+    })
+  }
+
+  /** One transaction consumes the old refresh and commits the recovery record and successor. */
+  rotateRefresh(digest: string, tenantId: string, deviceId: string, nonce: string, pair: TokenPairDigests): void {
+    this.storage.transactionSync(() => {
+      const previous = this.findToken(digest)
+      if (previous === null || previous.tenant_id !== tenantId || previous.device_id !== deviceId
+        || previous.kind !== 'refresh' || previous.used !== 0) throw new StoreError('AUTH_INVALID', 401)
+      if (previous.expires_at <= Date.now()) throw new StoreError('TOKEN_EXPIRED', 401)
+      this.purgeExpiredTokens()
+      this.markTokenUsed(digest, { nonce, accessExpiresAt: pair.accessExpiresAt, refreshExpiresAt: pair.refreshExpiresAt })
+      this.deleteTokensFor(tenantId, deviceId, true)
+      this.insertPair(tenantId, deviceId, pair)
+    })
   }
 
   deleteTokensFor(tenantId: string, deviceId: string, preserveUsedRefresh = false): void {

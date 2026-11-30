@@ -12,20 +12,26 @@
  */
 import { DurableObject } from 'cloudflare:workers'
 import type { Env } from './env.js'
-import { resolveTiming, resolveTurn, type TimingConfig, type TurnConfig } from './config.js'
-import { Store, StoreError, type TenantIdentity, type TenantPrincipal } from './store.js'
+import { resolveFrameLimit, resolveTiming, resolveTurn, type TimingConfig, type TurnConfig } from './config.js'
+import { AttentionWebhook, resolveAttentionWebhook } from './attention-webhook.js'
+import { LIMITS, Store, StoreError, type TenantIdentity, type TenantPrincipal, type TokenRow } from './store.js'
 import { err, fromThrown, ok, type Result } from './result.js'
-import { sha256Hex, randomToken } from './crypto.js'
+import { deriveRefreshSuccessor, sha256Hex, randomToken } from './crypto.js'
 import { TurnCredentialCache, type IceServer } from './turn.js'
 import {
-  FRAME_BUDGET, MAX_CONTROL_FRAME_BYTES, MAX_ICE_CANDIDATES_PER_CONNECTION, MAX_RELAY_FRAME_BYTES,
-  SERVER_SHUTDOWN_CLOSE_CODE, SERVER_SHUTDOWN_CLOSE_REASON, TRANSPORT_NAMES,
+  ATTENTION_SIGNAL_CAPABILITY, CONNECTION_FAILED_CLOSE_CODE, FRAME_BUDGET, MAX_CONTROL_FRAME_BYTES,
+  MAX_ICE_CANDIDATES_PER_CONNECTION, MAX_RELAY_FRAME_BYTES, TRANSPORT_NAMES,
   capabilityFor, createControlFrame, decodeControlFrame, encodeFrame, modernHost,
-  parseConnectRequest, parseHello, parsePingPong, parseRelay, parseSecureHandshake,
-  parseTarget, parseTransportSelected, ProtocolError, type ControlFrame, type TransportName,
+  parseAttentionSignal, parseConnectRequest, parseHello, parsePingPong, parseRelay, parseSecureHandshake,
+  parseTarget, parseTransportSelected, ProtocolError, utf8Bytes, type AttentionDigest, type ControlFrame, type TransportName,
 } from './protocol.js'
 
 type ConnectionState = 'awaiting_hello' | 'authenticated' | 'closing' | 'closed'
+
+interface DeviceCredentials {
+  accessToken: string; refreshToken: string
+  accessTokenExpiresAt: number; refreshTokenExpiresAt: number
+}
 
 /** Per-socket state, persisted through hibernation. Must stay under 16 KB. */
 interface Attachment {
@@ -43,11 +49,23 @@ interface Attachment {
   nextPingAt?: number
   /** One logical link per client; hosting sockets do not carry all their clients. */
   link?: LinkSnapshot
-  nonce?: string | undefined
+  /** The previous single-nonce format remains readable after an in-place deployment. */
+  nonce?: string
+  pendingNonces?: string[]
+  /** Drop only delayed frames from links that belonged to this exact socket. */
+  droppedLinks?: { id: string; until: number }[]
   /** Frame budget window, reset per second. */
   windowStart?: number
   frames?: number
   bytes?: number
+  droppedFrames?: number
+  droppedBytes?: number
+  /** Online-only summary; hibernation must not reset revision or rate limits. */
+  attention?: { digest: AttentionDigest; tokens: number; lastRefillAt: number; alertActive: boolean }
+}
+
+function outstandingNonces(attachment: Attachment): string[] {
+  return attachment.pendingNonces ?? (attachment.nonce === undefined ? [] : [attachment.nonce])
 }
 
 interface Link {
@@ -70,6 +88,11 @@ interface LinkSnapshot extends Omit<Link, 'counters'> {
 }
 
 const WEBRTC_FALLBACK_TIMEOUT_MS = 12_000
+const DIRECT_ONLY_FALLBACK_MS = 3_000
+const DROPPED_LINK_TTL_MS = 300_000
+const RETAINED_DROPPED_LINKS_PER_SOCKET = 32
+const DROPPED_FRAME_BUDGET = { frames: 1024, bytes: 8 * MAX_RELAY_FRAME_BYTES }
+const ATTENTION_BURST = 5
 /**
  * Connection and link ceilings, matching the reference server exactly.
  *
@@ -116,17 +139,14 @@ export class Gateway extends DurableObject<Env> {
   private readonly turn: TurnConfig | null
   private readonly store: Store
   private readonly turnCredentials: TurnCredentialCache
+  private readonly frameLimit: number
+  private readonly attentionWebhook: AttentionWebhook | null
 
   /** JSON [tenantId, deviceId] -> socket; restored only from tenant-bound attachments. */
   private readonly peers = new Map<string, WebSocket>()
   private readonly links = new Map<string, Link>()
-  /** Guards credential issuance across async hashes; pending events cannot hibernate mid-flight. */
-  private readonly credentialEpoch = new Map<string, number>()
-  private bumpCredentialEpoch(tenantId: string, deviceId: string): number {
-    const key = peerKey(tenantId, deviceId), next = (this.credentialEpoch.get(key) ?? 0) + 1
-    this.credentialEpoch.set(key, next)
-    return next
-  }
+  /** Only in-flight registrations need a generation guard; refresh rechecks its SQL row. */
+  private readonly credentialEpoch = new Map<string, symbol>()
   /** Bytes queued but not yet flushed per socket, standing in for `bufferedAmount`. */
   private readonly pending = new WeakMap<WebSocket, number>()
 
@@ -135,6 +155,9 @@ export class Gateway extends DurableObject<Env> {
     this.timing = resolveTiming(env)
     this.turn = resolveTurn(env)
     this.turnCredentials = new TurnCredentialCache(env)
+    this.frameLimit = resolveFrameLimit(env)
+    const attention = resolveAttentionWebhook(env)
+    this.attentionWebhook = attention === null ? null : new AttentionWebhook(attention)
     // The schema statements run once per object instance. The DO is a singleton,
     // so this happens once per cold start, not per request — re-running them on
     // every access was a needless source of SQLite lock contention.
@@ -202,13 +225,26 @@ export class Gateway extends DurableObject<Env> {
 
   private forgetLink(link: Link): void {
     this.links.delete(link.id)
-    const client = this.peer(link.tenantId, link.client)
-    if (client === undefined) return
-    const attachment = client.deserializeAttachment() as Attachment
-    if (attachment.link?.id === link.id) {
-      delete attachment.link
-      client.serializeAttachment(attachment)
+    const now = Date.now()
+    for (const deviceId of [link.host, link.client]) {
+      const socket = this.peer(link.tenantId, deviceId)
+      if (socket?.readyState !== WebSocket.OPEN) continue
+      const attachment = socket.deserializeAttachment() as Attachment
+      if (attachment.state !== 'authenticated') continue
+      if (attachment.link?.id === link.id) delete attachment.link
+      const retained = (attachment.droppedLinks ?? []).filter(entry => entry.until > now && entry.id !== link.id)
+      attachment.droppedLinks = [...retained.slice(-(RETAINED_DROPPED_LINKS_PER_SOCKET - 1)),
+        { id: link.id, until: now + DROPPED_LINK_TTL_MS }]
+      socket.serializeAttachment(attachment)
     }
+  }
+
+  private isDroppedLinkFrame(attachment: Attachment, frame: ControlFrame, now: number): boolean {
+    if (frame.type === 'hello' || frame.type === 'ping' || frame.type === 'pong' || frame.type === 'connect.request'
+      || frame.type === 'host.attention.signal') return false
+    const id = frame.payload.connectionId
+    return typeof id === 'string' && !this.links.has(id)
+      && (attachment.droppedLinks?.some(entry => entry.id === id && entry.until > now) ?? false)
   }
 
   // -------------------------------------------------------------------------
@@ -264,24 +300,26 @@ export class Gateway extends DurableObject<Env> {
       return
     }
 
-    // Frame budget: cheap DoS guard, per connection.
+    // Late messages from a known retired link have their own bounded lane.
+    // The combined pre-decode ceiling still applies to every frame.
     const now = Date.now()
     if (now - (attachment.windowStart ?? 0) >= FRAME_BUDGET.windowMs) {
       attachment.windowStart = now
-      attachment.frames = 0
-      attachment.bytes = 0
+      attachment.frames = attachment.bytes = attachment.droppedFrames = attachment.droppedBytes = 0
     }
-    attachment.frames = (attachment.frames ?? 0) + 1
-    attachment.bytes = (attachment.bytes ?? 0) + raw.length
-    if (attachment.frames > FRAME_BUDGET.frames || attachment.bytes > FRAME_BUDGET.bytes) {
-      this.fail(ws, 'RATE_LIMITED')
-      return
+    const frameBytes = utf8Bytes(raw)
+    if (frameBytes > MAX_RELAY_FRAME_BYTES) { this.fail(ws, 'FRAME_TOO_LARGE'); return }
+    const frames = attachment.frames ?? 0, bytes = attachment.bytes ?? 0
+    const droppedFrames = attachment.droppedFrames ?? 0, droppedBytes = attachment.droppedBytes ?? 0
+    const droppedLimit = Math.max(DROPPED_FRAME_BUDGET.frames, this.frameLimit * 2)
+    if (frames + droppedFrames + 1 > this.frameLimit + droppedLimit
+      || bytes + droppedBytes + frameBytes > FRAME_BUDGET.bytes + DROPPED_FRAME_BUDGET.bytes) {
+      this.fail(ws, 'RATE_LIMITED'); return
     }
-    ws.serializeAttachment(attachment)
 
     let frame: ControlFrame
     try {
-      frame = decodeControlFrame(raw)
+      frame = decodeControlFrame(raw, frameBytes)
       // Negotiation frames only. `relay` is the data plane — a live session sends them
       // continuously — so logging each one would turn a working tunnel into a log
       // firehose, and `ping`/`pong` would add nothing but noise.
@@ -292,6 +330,22 @@ export class Gateway extends DurableObject<Env> {
       this.fail(ws, error instanceof ProtocolError ? error.code : 'INVALID_MESSAGE')
       return
     }
+
+    const delayed = attachment.state === 'authenticated' && this.isDroppedLinkFrame(attachment, frame, now)
+    if (delayed) {
+      attachment.droppedFrames = droppedFrames + 1
+      attachment.droppedBytes = droppedBytes + frameBytes
+      if (attachment.droppedFrames > droppedLimit || attachment.droppedBytes > DROPPED_FRAME_BUDGET.bytes) {
+        this.fail(ws, 'RATE_LIMITED'); return
+      }
+    } else {
+      attachment.frames = frames + 1
+      attachment.bytes = bytes + frameBytes
+      if (attachment.frames > this.frameLimit || attachment.bytes > FRAME_BUDGET.bytes) {
+        this.fail(ws, 'RATE_LIMITED'); return
+      }
+    }
+    ws.serializeAttachment(attachment)
 
     if (attachment.state === 'awaiting_hello') {
       await this.handleHello(ws, attachment, frame)
@@ -310,6 +364,8 @@ export class Gateway extends DurableObject<Env> {
       this.fail(ws, 'AUTH_INVALID')
       return
     }
+
+    if (delayed) return
 
     try {
       this.handleAuthenticated(ws, attachment as Required<Pick<Attachment, 'tenantId' | 'deviceId' | 'role' | 'capabilities' | 'version'>> & Attachment, frame)
@@ -425,7 +481,8 @@ export class Gateway extends DurableObject<Env> {
     attachment.tenantId = tenant.tenantId
     attachment.deviceId = hello.deviceId
     attachment.role = hello.role
-    attachment.capabilities = this.negotiatedCapabilities(hello.capabilities)
+    const negotiated = this.negotiatedCapabilities(hello.capabilities)
+    attachment.capabilities = negotiated
     attachment.version = hello.clientVersion ?? device.client_version
     attachment.lastPong = Date.now()
     attachment.nextPingAt = Date.now() + this.timing.heartbeatIntervalMs
@@ -436,6 +493,7 @@ export class Gateway extends DurableObject<Env> {
     this.peers.set(peerKey(tenant.tenantId, hello.deviceId), ws)
     this.store.touchDevice(tenant.tenantId, hello.deviceId, hello.clientVersion, hello.harnessVersion)
 
+    const webrtcEnabled = TRANSPORT_NAMES.some(transport => transport !== 'relay' && negotiated.includes(capabilityFor(transport)))
     this.send(ws, createControlFrame('hello.ack', {
       protocol: 1,
       serverVersion: SERVER_VERSION,
@@ -444,16 +502,15 @@ export class Gateway extends DurableObject<Env> {
       maxControlFrameBytes: MAX_CONTROL_FRAME_BYTES,
       maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES,
       capabilities: attachment.capabilities,
-      webrtcEnabled: true,
-      webrtcFallbackTimeoutMs: WEBRTC_FALLBACK_TIMEOUT_MS,
+      webrtcEnabled,
+      webrtcFallbackTimeoutMs: webrtcEnabled && !this.turnEnabled ? DIRECT_ONLY_FALLBACK_MS : WEBRTC_FALLBACK_TIMEOUT_MS,
     }))
 
     void this.scheduleAlarm()
   }
 
   private negotiatedCapabilities(offered: readonly string[]): string[] {
-    if (!this.turnEnabled) return offered.filter(capability => capability !== 'transport.turn')
-    return [...offered]
+    return offered.filter(capability => this.turnEnabled || capability !== 'transport.turn')
   }
 
   private get turnEnabled(): boolean { return this.turn !== null }
@@ -476,14 +533,18 @@ export class Gateway extends DurableObject<Env> {
     }
     if (frame.type === 'pong') {
       const { nonce } = parsePingPong(frame.payload)
-      if (attachment.nonce !== undefined && nonce === attachment.nonce) {
+      const pending = outstandingNonces(attachment)
+      const index = pending.indexOf(nonce)
+      if (index >= 0) {
         attachment.lastPong = Date.now()
-        attachment.nonce = undefined
+        attachment.pendingNonces = pending.slice(index + 1)
+        delete attachment.nonce
         ws.serializeAttachment(attachment)
       }
       return
     }
 
+    if (frame.type === 'host.attention.signal') { this.handleAttention(ws, attachment, frame); return }
     if (frame.type === 'connect.request') { this.handleConnectRequest(ws, attachment, frame); return }
 
     // `connect.accepted` / `connect.rejected` answer a specific connection and carry
@@ -554,6 +615,44 @@ export class Gateway extends DurableObject<Env> {
     throw new ProtocolError('INVALID_MESSAGE')
   }
 
+  private handleAttention(
+    ws: WebSocket,
+    attachment: Attachment & { tenantId: string; deviceId: string; role: 'host' | 'client'; capabilities: string[] },
+    frame: ControlFrame,
+  ): void {
+    if (attachment.role !== 'host') throw new ProtocolError('MEMBERSHIP_REQUIRED')
+    if (!attachment.capabilities.includes(ATTENTION_SIGNAL_CAPABILITY)) throw new ProtocolError('CAPABILITY_NOT_SUPPORTED')
+    const { digest } = parseAttentionSignal(frame.payload)
+    const previous = attachment.attention
+    if (previous !== undefined && previous.digest.revision >= digest.revision) return
+    const now = Date.now()
+    const tokens = previous === undefined ? ATTENTION_BURST
+      : Math.min(ATTENTION_BURST, previous.tokens + Math.max(0, now - previous.lastRefillAt) / 1000)
+    const clear = digest.urgentKind === 'clear'
+    const priority = digest.urgency === 'critical' || clear
+    const deliver = tokens >= 1 || priority
+    const state = { digest, tokens: deliver ? Math.max(0, tokens - 1) : tokens, lastRefillAt: now,
+      alertActive: previous?.alertActive ?? false }
+    attachment.attention = state
+    ws.serializeAttachment(attachment)
+    if (!deliver || this.attentionWebhook === null || (clear ? !state.alertActive : digest.urgency === 'silent')) return
+    const name = this.store.getDevice(attachment.tenantId, attachment.deviceId)?.name
+    if (name === undefined) return
+    const delivery = this.attentionWebhook.notify(attachment.tenantId, attachment.deviceId, name, digest)
+    if (delivery === undefined) return
+    // Track a started alert in the socket snapshot, not in a cross-tenant map.
+    state.alertActive = !clear
+    ws.serializeAttachment(attachment)
+    this.ctx.waitUntil(delivery.then(() => undefined))
+  }
+
+  private attentionFields(tenantId: string, deviceId: string): { attentionDigest?: AttentionDigest } {
+    const socket = this.peer(tenantId, deviceId)
+    if (socket?.readyState !== WebSocket.OPEN) return {}
+    const attachment = socket.deserializeAttachment() as Attachment
+    return attachment.role === 'host' && attachment.attention !== undefined ? { attentionDigest: attachment.attention.digest } : {}
+  }
+
   /**
    * Host's answer to a connect.request.
    *
@@ -604,11 +703,16 @@ export class Gateway extends DurableObject<Env> {
 
     const hostSocket = this.peer(attachment.tenantId, request.hostDeviceId)
     const hostDevice = this.store.getDevice(attachment.tenantId, request.hostDeviceId)
-    if (hostSocket === undefined || hostDevice === null || hostDevice.role !== 'host' || hostDevice.revoked !== 0) {
+    if (hostSocket?.readyState !== WebSocket.OPEN || hostDevice === null || hostDevice.role !== 'host' || hostDevice.revoked !== 0) {
       this.send(ws, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true }))
       return
     }
     const hostAttachment = (hostSocket.deserializeAttachment() ?? {}) as Attachment
+    if (Date.now() - (hostAttachment.lastPong ?? 0) > this.timing.heartbeatDisconnectMs) {
+      this.dropPeer(attachment.tenantId, request.hostDeviceId, 'CONNECTION_FAILED')
+      this.send(ws, createControlFrame('error', { code: 'HOST_OFFLINE', message: 'Host is offline.', retryable: true }))
+      return
+    }
     const hostCapabilities = hostAttachment.capabilities ?? []
 
     // Relay is the floor: without it there is no data path at all.
@@ -768,10 +872,12 @@ export class Gateway extends DurableObject<Env> {
         continue
       }
       if (now < (attachment.nextPingAt ?? 0)) continue
-      attachment.nonce = crypto.randomUUID()
+      const nonce = crypto.randomUUID()
+      attachment.pendingNonces = [...outstandingNonces(attachment).slice(-1), nonce]
+      delete attachment.nonce
       attachment.nextPingAt = now + heartbeatIntervalMs
       socket.serializeAttachment(attachment)
-      this.send(socket, createControlFrame('ping', { nonce: attachment.nonce }))
+      this.send(socket, createControlFrame('ping', { nonce }))
     }
     for (const link of [...this.links.values()]) {
       if (link.stage !== 'ready' && now - link.created >= LINK_PENDING_TIMEOUT_MS) {
@@ -884,7 +990,7 @@ export class Gateway extends DurableObject<Env> {
       delete attachment.link
       ws.serializeAttachment(attachment)
       if (frame !== undefined) this.send(ws, frame)
-      const closeCode = code === 'CONNECTION_REPLACED' ? CLOSE_CODE_REPLACED : SERVER_SHUTDOWN_CLOSE_CODE
+      const closeCode = code === 'CONNECTION_REPLACED' ? CLOSE_CODE_REPLACED : CONNECTION_FAILED_CLOSE_CODE
       ws.close(closeCode, code)
     } catch {
       // Already closing; the runtime reaps it.
@@ -924,82 +1030,86 @@ export class Gateway extends DurableObject<Env> {
   // RPC surface for the Worker (HTTP API lives outside, state lives here)
   // -------------------------------------------------------------------------
 
-  /** Register a device and issue its first credential pair. */
+  /** Register a device and atomically replace its credential pair. */
   async registerDevice(tenantId: string, input: {
     deviceId: string; role: 'host' | 'client'; name: string; platform: string
     identityKey: string; clientVersion: string; harnessVersion?: string
-  }): Promise<Result<{ accessToken: string; refreshToken: string; accessTokenExpiresAt: number; refreshTokenExpiresAt: number }>> {
+  }): Promise<Result<DeviceCredentials>> {
+    const key = peerKey(tenantId, input.deviceId)
+    let epoch: symbol | undefined
     try {
       if (this.store.getTenant(tenantId) === null) return err('AUTH_INVALID', 401)
-      this.store.purgeExpiredTokens()
-      const { created } = this.store.upsertDevice(tenantId, {
-        device_id: input.deviceId,
-        role: input.role,
-        name: input.name,
-        platform: input.platform,
-        identity_key: input.identityKey,
-        client_version: input.clientVersion,
-        harness_version: input.harnessVersion ?? null,
-      })
-      // Re-registering a device invalidates its old tokens, so a revoked credential
-      // cannot be resurrected by re-registering.
-      const epoch = this.bumpCredentialEpoch(tenantId, input.deviceId)
-      this.store.deleteTokensFor(tenantId, input.deviceId)
-      this.turnCredentials.forget(peerKey(tenantId, input.deviceId))
-      if (created) this.store.touchDevice(tenantId, input.deviceId)
-      return ok(await this.issueTokens(tenantId, input.deviceId, epoch))
+      epoch = Symbol()
+      this.credentialEpoch.set(key, epoch)
+      const pair = { accessToken: randomToken(), refreshToken: randomToken() }
+      const digests = await this.pairDigests(pair)
+      if (this.credentialEpoch.get(key) !== epoch) return err('AUTH_INVALID', 401)
+      const now = Date.now(), accessExpiresAt = now + LIMITS.accessTokenMs, refreshExpiresAt = now + LIMITS.refreshTokenMs
+      this.store.registerWithTokens(tenantId, {
+        device_id: input.deviceId, role: input.role, name: input.name, platform: input.platform,
+        identity_key: input.identityKey, client_version: input.clientVersion, harness_version: input.harnessVersion ?? null,
+      }, { ...digests, accessExpiresAt, refreshExpiresAt })
+      this.turnCredentials.forget(key)
+      return ok({ ...pair, accessTokenExpiresAt: accessExpiresAt, refreshTokenExpiresAt: refreshExpiresAt })
     } catch (error) { return fromThrown(error) }
+    finally { if (epoch !== undefined && this.credentialEpoch.get(key) === epoch) this.credentialEpoch.delete(key) }
   }
 
-  /** Issue a fresh token pair, computing digests off the synchronous SQL path. */
-  private async issueTokens(tenantId: string, deviceId: string, epoch: number): Promise<{
-    accessToken: string; refreshToken: string; accessTokenExpiresAt: number; refreshTokenExpiresAt: number
-  }> {
-    const { LIMITS } = await import('./store.js')
-    this.store.purgeExpiredTokens()
-    if (this.store.getTenant(tenantId) === null || this.store.getDevice(tenantId, deviceId)?.revoked !== 0) throw new StoreError('AUTH_INVALID', 401)
-    if (this.store.countTokens(tenantId) + 2 > LIMITS.tokens) throw new StoreError('RATE_LIMITED', 429)
-    const accessToken = randomToken()
-    const refreshToken = randomToken()
-    const accessTokenExpiresAt = Date.now() + LIMITS.accessTokenMs
-    const refreshTokenExpiresAt = Date.now() + LIMITS.refreshTokenMs
-    const [accessDigest, refreshDigest] = await Promise.all([sha256Hex(accessToken), sha256Hex(refreshToken)])
-    // Hashing yields; re-registration/rotation owns a new credential generation.
-    if (this.credentialEpoch.get(peerKey(tenantId, deviceId)) !== epoch) throw new StoreError('AUTH_INVALID', 401)
-    if (this.store.getTenant(tenantId) === null || this.store.getDevice(tenantId, deviceId)?.revoked !== 0) throw new StoreError('AUTH_INVALID', 401)
-    if (this.store.countTokens(tenantId) + 2 > LIMITS.tokens) throw new StoreError('RATE_LIMITED', 429)
-    this.store.insertToken(accessDigest, tenantId, deviceId, 'access', accessTokenExpiresAt)
-    this.store.insertToken(refreshDigest, tenantId, deviceId, 'refresh', refreshTokenExpiresAt)
-    return { accessToken, refreshToken, accessTokenExpiresAt, refreshTokenExpiresAt }
+  private async pairDigests(pair: Pick<DeviceCredentials, 'accessToken' | 'refreshToken'>) {
+    const [accessDigest, refreshDigest] = await Promise.all([sha256Hex(pair.accessToken), sha256Hex(pair.refreshToken)])
+    return { accessDigest, refreshDigest }
   }
 
-  /** Rotate a refresh token, detecting reuse. */
-  async refreshToken(deviceId: string, refreshToken: string): Promise<Result<{
-    accessToken: string; refreshToken: string; accessTokenExpiresAt: number; refreshTokenExpiresAt: number
-  }>> {
+  private checkedRefresh(digest: string, deviceId: string): TokenRow {
+    const row = this.store.findToken(digest)
+    if (row === null || row.kind !== 'refresh' || row.device_id !== deviceId
+      || this.store.getTenant(row.tenant_id) === null) throw new StoreError('AUTH_INVALID', 401)
+    const device = this.store.getDevice(row.tenant_id, deviceId)
+    if (device === null) throw new StoreError('AUTH_INVALID', 401)
+    if (device.revoked !== 0) throw new StoreError('DEVICE_REVOKED', 403)
+    if (row.expires_at <= Date.now()) throw new StoreError('TOKEN_EXPIRED', 401)
+    return row
+  }
+
+  /** Rotate once; a lost response can be recovered while its immediate successor is unused. */
+  async refreshToken(deviceId: string, refreshToken: string): Promise<Result<DeviceCredentials>> {
     try {
       const digest = await sha256Hex(refreshToken)
-      const record = this.store.findToken(digest)
-      if (record === null || record.kind !== 'refresh' || record.device_id !== deviceId) return err('AUTH_INVALID', 401)
-      const tenantId = record.tenant_id
-      if (this.store.getTenant(tenantId) === null) return err('AUTH_INVALID', 401)
-      const device = this.store.getDevice(tenantId, deviceId)
-      if (device === null) return err('AUTH_INVALID', 401)
-      if (device.revoked !== 0) return err('DEVICE_REVOKED', 403)
-      if (record.expires_at <= Date.now()) return err('TOKEN_EXPIRED', 401)
-      if (record.used !== 0) {
-        this.store.revokeDevice(tenantId, deviceId)
-        this.turnCredentials.forget(peerKey(tenantId, deviceId))
-        this.dropPeer(tenantId, deviceId, 'AUTH_INVALID')
-        return err('AUTH_INVALID', 401)
-      }
-      const epoch = this.bumpCredentialEpoch(tenantId, deviceId)
-      this.store.markTokenUsed(digest)
-      // Keep used refresh digests until their original expiry. Otherwise deleting
-      // the marker would turn reuse into a harmless not-found and leave new tokens live.
-      this.store.deleteTokensFor(tenantId, deviceId, true)
-      return ok(await this.issueTokens(tenantId, deviceId, epoch))
+      const first = this.checkedRefresh(digest, deviceId)
+      if (first.used !== 0) return await this.recoverRefresh(digest, refreshToken, first)
+      const tenantId = first.tenant_id, nonce = randomToken()
+      const pair = await deriveRefreshSuccessor(refreshToken, tenantId, deviceId, nonce)
+      const digests = await this.pairDigests(pair)
+      // Crypto yields: revalidate the current token, tenant and device before any
+      // write. If a concurrent request already committed, return its exact pair.
+      const current = this.checkedRefresh(digest, deviceId)
+      if (current.tenant_id !== tenantId) return err('AUTH_INVALID', 401)
+      if (current.used !== 0) return await this.recoverRefresh(digest, refreshToken, current)
+      const now = Date.now(), accessExpiresAt = now + LIMITS.accessTokenMs, refreshExpiresAt = now + LIMITS.refreshTokenMs
+      this.store.rotateRefresh(digest, tenantId, deviceId, nonce, { ...digests, accessExpiresAt, refreshExpiresAt })
+      return ok({ ...pair, accessTokenExpiresAt: accessExpiresAt, refreshTokenExpiresAt: refreshExpiresAt })
     } catch (error) { return fromThrown(error) }
+  }
+
+  private async recoverRefresh(digest: string, bearer: string, row: TokenRow): Promise<Result<DeviceCredentials>> {
+    const { tenant_id: tenantId, device_id: deviceId, recovery_nonce: nonce,
+      recovery_access_expires_at: accessExpiresAt, recovery_refresh_expires_at: refreshExpiresAt } = row
+    // Pre-upgrade tombstones cannot recover a lost response. Reject without revoking.
+    if (typeof nonce !== 'string' || typeof accessExpiresAt !== 'number' || typeof refreshExpiresAt !== 'number') return err('AUTH_INVALID', 401)
+    const pair = await deriveRefreshSuccessor(bearer, tenantId, deviceId, nonce)
+    const { accessDigest, refreshDigest } = await this.pairDigests(pair)
+    const current = this.checkedRefresh(digest, deviceId)
+    if (current.tenant_id !== tenantId || current.used === 0 || current.recovery_nonce !== nonce
+      || current.recovery_access_expires_at !== accessExpiresAt || current.recovery_refresh_expires_at !== refreshExpiresAt) return err('AUTH_INVALID', 401)
+    const next = this.store.findToken(refreshDigest)
+    if (next === null || next.tenant_id !== tenantId || next.device_id !== deviceId || next.kind !== 'refresh'
+      || next.expires_at !== refreshExpiresAt) return err('INTERNAL_ERROR', 503)
+    if (next.used !== 0) return err('AUTH_INVALID', 401)
+    if (next.expires_at <= Date.now()) return err('TOKEN_EXPIRED', 401)
+    const access = this.store.findToken(accessDigest)
+    if (access === null ? accessExpiresAt > Date.now() : access.tenant_id !== tenantId
+      || access.device_id !== deviceId || access.kind !== 'access' || access.expires_at !== accessExpiresAt) return err('INTERNAL_ERROR', 503)
+    return ok({ ...pair, accessTokenExpiresAt: accessExpiresAt, refreshTokenExpiresAt: refreshExpiresAt })
   }
 
   /** Synchronous so authorization can be checked again after an upstream await. */
@@ -1007,7 +1117,7 @@ export class Gateway extends DurableObject<Env> {
     tenantId: string; account: string; membershipId: string
     deviceId: string; role: 'host' | 'client'; name: string; platform: string
     identityKey: string; clientVersion: string; harnessVersion: string | null
-    revoked: boolean; lastSeenAt: number; online: boolean
+    revoked: boolean; lastSeenAt: number; online: boolean; attentionDigest?: AttentionDigest
   }> {
     const record = this.store.findToken(digest)
     if (record === null || record.kind !== 'access') return err('AUTH_INVALID', 401)
@@ -1023,6 +1133,7 @@ export class Gateway extends DurableObject<Env> {
       identityKey: device.identity_key, clientVersion: device.client_version,
       harnessVersion: device.harness_version, revoked: false, lastSeenAt: device.last_seen_at,
       online: this.peers.has(peerKey(tenant.tenantId, device.device_id)),
+      ...this.attentionFields(tenant.tenantId, device.device_id),
     })
   }
 
@@ -1072,7 +1183,7 @@ export class Gateway extends DurableObject<Env> {
   async listDevices(tenantId: string): Promise<Array<{
     tenantId: string; membershipId: string
     deviceId: string; role: string; name: string; platform: string; clientVersion: string
-    identityKey: string; harnessVersion: string | null; lastSeenAt: number; online: boolean
+    identityKey: string; harnessVersion: string | null; lastSeenAt: number; online: boolean; attentionDigest?: AttentionDigest
   }>> {
     const principal = this.store.getTenant(tenantId)
     if (principal === null) return []
@@ -1087,6 +1198,7 @@ export class Gateway extends DurableObject<Env> {
       harnessVersion: device.harness_version,
       lastSeenAt: device.last_seen_at,
       online: this.peers.has(peerKey(tenantId, device.device_id)),
+      ...this.attentionFields(tenantId, device.device_id),
     }))
   }
 
@@ -1103,14 +1215,39 @@ export class Gateway extends DurableObject<Env> {
       identityKey: device.identity_key, clientVersion: device.client_version,
       harnessVersion: device.harness_version, lastSeenAt: device.last_seen_at,
       online: this.peers.has(peerKey(tenantId, device.device_id)),
+      ...this.attentionFields(tenantId, device.device_id),
     }
   }
 
   async revokeDevice(tenantId: string, deviceId: string): Promise<void> {
     if (this.store.getTenant(tenantId) === null) return
     this.store.revokeDevice(tenantId, deviceId)
-    this.turnCredentials.forget(peerKey(tenantId, deviceId))
+    const key = peerKey(tenantId, deviceId)
+    this.credentialEpoch.delete(key)
+    this.turnCredentials.forget(key)
     this.dropPeer(tenantId, deviceId, 'AUTH_INVALID')
+  }
+
+  /** Device authority can only rename a Host from its own tenant. */
+  async renameDeviceAuthorized(authority: { kind: 'session'; tenantId: string } | { kind: 'device'; accessToken: string },
+    targetId: string, name: string): Promise<Result<{ name: string }>> {
+    try {
+      let tenantId: string
+      if (authority.kind === 'device') {
+        const source = this.authenticateDigest(await sha256Hex(authority.accessToken))
+        if (!source.ok) return source
+        if (source.value.role !== 'client') return err('MEMBERSHIP_REQUIRED', 403)
+        tenantId = source.value.tenantId
+      } else {
+        tenantId = authority.tenantId
+        if (this.store.getTenant(tenantId) === null) return err('ACCOUNT_AUTH_REQUIRED', 401)
+      }
+      const target = this.deviceSummary(tenantId, targetId)
+      if (target === null) return err('DEVICE_NOT_FOUND', 404)
+      if (target.role !== 'host') return err('MEMBERSHIP_REQUIRED', 403)
+      this.store.renameDevice(tenantId, targetId, name)
+      return ok({ name })
+    } catch (error) { return fromThrown(error) }
   }
 
   async renameDevice(tenantId: string, deviceId: string, name: string): Promise<void> {
@@ -1118,12 +1255,16 @@ export class Gateway extends DurableObject<Env> {
     this.store.renameDevice(tenantId, deviceId, name)
   }
 
-  /** True only during a live, unexpired link's negotiation window. */
+  /** Live negotiating links and WebRTC-capable ready links may obtain TURN. */
   private turnLink(tenantId: string, deviceId: string, connectionId: string): Link | undefined {
     const link = this.links.get(connectionId)
     if (this.store.getTenant(tenantId) === null || link === undefined || link.tenantId !== tenantId || (link.host !== deviceId && link.client !== deviceId)) return
-    if (link.stage !== 'accepted' && link.stage !== 'handshake') return
-    if (Date.now() - link.created >= LINK_PENDING_TIMEOUT_MS) return
+    if (link.stage === 'pending') return
+    if (link.stage === 'ready') {
+      // Upgrades are negotiated inside the authenticated Noise tunnel. Do not
+      // reopen control-channel signaling or grant TURN to relay-only links.
+      if (!link.preferredTransports.some(transport => transport !== 'relay')) return
+    } else if (Date.now() - link.created >= LINK_PENDING_TIMEOUT_MS) return
     for (const id of [link.host, link.client]) {
       const socket = this.peer(link.tenantId, id)
       if (socket?.readyState !== WebSocket.OPEN) return

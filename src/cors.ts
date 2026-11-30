@@ -60,7 +60,7 @@ export function preflightResponse(request: Request, allowedOrigins: readonly str
     status: 204,
     headers: {
       ...headers,
-      'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH, DELETE, OPTIONS',
       // Echo the requested headers rather than a fixed list: the UI sends
       // Authorization and Content-Type, and hardcoding the set would break silently
       // the first time a client adds one.
