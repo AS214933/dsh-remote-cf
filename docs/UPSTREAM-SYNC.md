@@ -1,4 +1,16 @@
-# Self-hosted Server upstream sync — 2026-11-30
+# Self-hosted Server upstream sync
+
+Canonical source: [`liguobao/ds-harness-remote`](https://github.com/liguobao/ds-harness-remote) (`main`). [`AS214933/ds-harness-remote`](https://github.com/AS214933/ds-harness-remote) is a separate GitHub fork whose `main` contains its own Node Server auth/storage changes. `dsh-remote-cf` is an independent Workers port: use the canonical ref for a scoped `apps/server` and wire-contract comparison, then port applicable changes into `master`. Do not merge the entire monorepo into this repository or overwrite the fork's divergent `main`.
+
+In a checkout of the upstream repository or its fork, fetch canonical `main` as a separate remote-tracking ref. Review `git log <previous-pin>..upstream/main -- apps/server` and `git diff <previous-pin> upstream/main -- apps/server packages/protocol`; preserve the fork's own `main`. The canonical pin below identifies the reviewed source, not the revision of the Worker binary.
+
+## 2026-12-06: `201f1e6d` → `175c14aa`
+
+Pinned canonical [`175c14aa`](https://github.com/liguobao/ds-harness-remote/tree/175c14aa6b8242b7a1a5ff16ec8855e7e7854f22/apps/server). The only new `apps/server` commit in this interval, [configurable WebRTC fallback timeout](https://github.com/liguobao/ds-harness-remote/commit/86e3950065f63f55dd137db6d8df6253e6d6f18c), is ported as the optional `DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS` binding with the upstream validation and unchanged 3,000/12,000 ms defaults. The override is a `hello.ack` hint, not a server-side connection timer. There is no database migration or tenant/admission change.
+
+The new [negotiated secure message size](https://github.com/liguobao/ds-harness-remote/commit/7969ed50) and [authorized Host Web services](https://github.com/liguobao/ds-harness-remote/commit/2681e33d) are negotiated inside the Host/client connection. They do not change the Server's control/Relay frame ceilings or add Web tunnel routes to its open-source self-hosted implementation. No client changes or Web tunnel were made here.
+
+## 2026-11-30: `201f1e6d`
 
 Baseline: canonical [`liguobao/ds-harness-remote` main at `201f1e6d`](https://github.com/liguobao/ds-harness-remote/tree/201f1e6da79d96395b18c1c3393ff71ed5c63a5a/apps/server). This is Server compatibility work, not an upgrade of the DSH/Remote clients or a claim of complete parity with the hosted service.
 

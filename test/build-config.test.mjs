@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,6 +25,7 @@ describe('private Workers Builds configuration', () => {
         DSH_SERVER_IDENTITY_PROBE_KEY: 'must-not-copy-runtime-secret', DSH_SERVER_IDENTITY_EVIDENCE_KEY: 'must-not-copy-runtime-secret', DSH_SERVER_OIDC_ADMISSION: 'application',
         DSH_SERVER_MAX_TENANTS: '10', DSH_SERVER_LEGACY_OWNER_SUBJECT: 'synthetic-owner-subject',
         DSH_SERVER_LEGACY_OWNER_ISSUER: 'https://auth.example.com/oidc', DSH_SERVER_IDENTITY_ENROLLMENT_ONLY: '1',
+        DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: ' 8000 ',
       } })
       expect(run.status).toBe(0)
       const text = readFileSync(path.join(cwd, 'wrangler.build.local.jsonc'), 'utf8')
@@ -33,6 +34,7 @@ describe('private Workers Builds configuration', () => {
       expect(config.vars.DSH_SERVER_PASSWORD_LOGIN).toBe('disabled')
       expect(config.vars.DSH_SERVER_OIDC_ADMISSION).toBe('application')
       expect(config.vars.DSH_SERVER_MAX_TENANTS).toBe('10')
+      expect(config.vars.DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS).toBe('8000')
       expect(config.vars.DSH_SERVER_LEGACY_OWNER_SUBJECT).toBe('synthetic-owner-subject')
       expect(config.vars.DSH_SERVER_LEGACY_OWNER_ISSUER).toBe('https://auth.example.com/oidc')
       expect(config.vars.DSH_SERVER_IDENTITY_ENROLLMENT_ONLY).toBe('1')
@@ -56,6 +58,19 @@ describe('private Workers Builds configuration', () => {
       }
     } finally { rmSync(cwd, { recursive: true, force: true }) }
   })
+  it('rejects an invalid fallback override before writing a deployment config', () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), 'dsh-config-test-'))
+    try {
+      const result = spawnSync(process.execPath, [script], { cwd, encoding: 'utf8', env: { ...process.env,
+        DSH_BUILD_WORKER_NAME: 'test-worker', DSH_SERVER_PUBLIC_URL: 'https://remote.example.com',
+        DSH_SERVER_ACCOUNT: 'owner@example.com', DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: '2147483648',
+      } })
+      expect(result.status).not.toBe(0)
+      expect(result.stderr).toContain('Invalid DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS')
+      expect(existsSync(path.join(cwd, 'wrangler.build.local.jsonc'))).toBe(false)
+    } finally { rmSync(cwd, { recursive: true, force: true }) }
+  })
+
   it('fails closed if private build identity is missing', () => {
     const cwd = mkdtempSync(path.join(tmpdir(), 'dsh-config-test-'))
     try {

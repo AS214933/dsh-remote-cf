@@ -503,7 +503,8 @@ export class Gateway extends DurableObject<Env> {
       maxRelayFrameBytes: MAX_RELAY_FRAME_BYTES,
       capabilities: attachment.capabilities,
       webrtcEnabled,
-      webrtcFallbackTimeoutMs: webrtcEnabled && !this.turnEnabled ? DIRECT_ONLY_FALLBACK_MS : WEBRTC_FALLBACK_TIMEOUT_MS,
+      webrtcFallbackTimeoutMs: this.timing.webrtcFallbackTimeoutMs
+        ?? (webrtcEnabled && !this.turnEnabled ? DIRECT_ONLY_FALLBACK_MS : WEBRTC_FALLBACK_TIMEOUT_MS),
     }))
 
     void this.scheduleAlarm()

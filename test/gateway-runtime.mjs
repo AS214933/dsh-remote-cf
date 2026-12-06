@@ -33,7 +33,8 @@ const runtime = new Miniflare(convertV4MiniflareOptions({ name: 'lifecycle-test'
     return new Response(JSON.stringify({ iceServers: [{ urls: 'turn:synthetic.example', username: `test-${call}`, credential: `test-only-${call}` }] }),
       { headers: { 'Content-Type': 'application/json' } })
   },
-  bindings: { TURN_KEY_ID: 'synthetic-test-key', TURN_KEY_API_TOKEN: 'synthetic-test-token', DSH_SERVER_ACCOUNT: 'owner@example.com', DSH_SERVER_PASSWORD: 'local-test-password-only',
+  bindings: { TURN_KEY_ID: 'synthetic-test-key', TURN_KEY_API_TOKEN: 'synthetic-test-token',
+    DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: '8000', DSH_SERVER_ACCOUNT: 'owner@example.com', DSH_SERVER_PASSWORD: 'local-test-password-only',
     DSH_SERVER_PUBLIC_URL: 'https://relay.example', SESSION_SECRET: 'test-session-secret-long-enough' } }))
 const sockets = []
 const evict = () => runtime.unsafeEvictDurableObject('lifecycle-test', 'Gateway', { name: 'gateway', webSockets: 'hibernate' })
@@ -81,7 +82,11 @@ try {
     const connection = wire(upgraded.webSocket)
     sockets.push(connection.socket)
     connection.send('hello', { role, deviceId, accessToken: credentials.accessToken, protocols: [1], capabilities: ['transport.relay', 'transport.p2p', 'transport.turn'] })
-    await connection.next('hello.ack')
+    const { payload } = await connection.next('hello.ack')
+    if (!baseline && !setupBaseline) {
+      assert.equal(payload.webrtcEnabled, true)
+      assert.equal(payload.webrtcFallbackTimeoutMs, 8_000)
+    }
     return { ...connection, deviceId, accessToken: credentials.accessToken }
   }
   const host = await connect('host'), client = await connect('client')

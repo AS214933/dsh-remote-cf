@@ -12,6 +12,7 @@
  * rate limits and the lockout instead.
  */
 import type { Env } from './env.js'
+import { parseWebrtcFallbackTimeoutMs } from './config.js'
 import { sha256Hex, timingSafeEqualBytes } from './crypto.js'
 
 export type LoginOutcome =
@@ -78,6 +79,7 @@ export function assertConfigured(env: Env): void {
   if (!env.SESSION_SECRET || env.SESSION_SECRET.length < 16) {
     throw new Error('SESSION_SECRET (at least 16 characters) is required to sign session cookies')
   }
+  parseWebrtcFallbackTimeoutMs(env.DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS)
 }
 
 /**

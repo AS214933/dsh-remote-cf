@@ -92,6 +92,8 @@ export interface Env {
   readonly DSH_SERVER_HELLO_TIMEOUT_MS?: string
   readonly DSH_SERVER_HEARTBEAT_INTERVAL_MS?: string
   readonly DSH_SERVER_HEARTBEAT_DISCONNECT_MS?: string
+  /** Optional hint advertised in hello.ack (milliseconds, 1–2147483647). */
+  readonly DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS?: string | number
   /** WebSocket frames/s per peer (64–65536, default 512). Byte ceilings are unchanged. */
   readonly DSH_SERVER_MAX_FRAMES_PER_SEC?: string
 }

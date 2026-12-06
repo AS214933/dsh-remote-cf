@@ -22,8 +22,15 @@ for (const key of ['DSH_SERVER_PASSWORD_LOGIN', 'LOGTO_ENDPOINT', 'LOGTO_CLIENT_
   'DSH_SERVER_OIDC_ADMISSION', 'DSH_SERVER_MAX_TENANTS', 'DSH_SERVER_LEGACY_OWNER_ISSUER',
   'DSH_SERVER_LEGACY_OWNER_SUBJECT', 'DSH_SERVER_IDENTITY_ENROLLMENT_ONLY',
   'DSH_SERVER_ALLOW_CONCURRENT_HOSTS', 'DSH_SERVER_ALLOWED_ORIGINS', 'DSH_SERVER_ATTENTION_WEBHOOK_TENANT',
-  'DSH_SERVER_MAX_FRAMES_PER_SEC']) {
+  'DSH_SERVER_MAX_FRAMES_PER_SEC', 'DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS']) {
   if (process.env[key]?.trim()) vars[key] = process.env[key].trim()
+}
+const fallback = vars.DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS
+if (fallback !== undefined) {
+  const ms = Number(fallback)
+  if (!Number.isInteger(ms) || ms < 1 || ms > 2_147_483_647) {
+    throw new Error('Invalid DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: expected an integer between 1 and 2147483647.')
+  }
 }
 // Explicit application admission is opt-in. Stable tenant ownership is issuer+sub,
 // never any allowlist email. Enrollment capability stays a runtime Secret.

@@ -75,6 +75,11 @@ describe('routes that must keep working', () => {
     }
   })
 
+  it('does not report healthy with an invalid WebRTC timeout override', async () => {
+    await expect(get('/healthz', makeEnv({ DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: '0' })))
+      .rejects.toThrow('Invalid DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS')
+  })
+
   it('routes /api/* to the API, not to 418', async () => {
     const response = await get('/api/v1/nope')
     // Unknown API routes are a 404 from the API layer, never a teapot: a client

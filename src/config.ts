@@ -2,14 +2,15 @@ import type { Env } from './env.js'
 
 /**
  * Runtime configuration, read from env with the same bounds as the reference
- * server. Every timing value is range-checked and falls back to a documented
- * default rather than reaching a scheduler as NaN.
+ * server. Invalid heartbeat settings retain their existing defaults; the
+ * optional WebRTC timeout override rejects invalid input like upstream.
  */
 
 export interface TimingConfig {
   helloTimeoutMs: number
   heartbeatIntervalMs: number
   heartbeatDisconnectMs: number
+  webrtcFallbackTimeoutMs: number | undefined
 }
 
 const HELLO_TIMEOUT = { min: 1000, max: 60_000, fallback: 5000 } as const
@@ -31,6 +32,15 @@ export function resolveFrameLimit(env: Env): number {
   return normalize(env.DSH_SERVER_MAX_FRAMES_PER_SEC, { min: 64, max: 65_536, fallback: 512 })
 }
 
+export function parseWebrtcFallbackTimeoutMs(value: unknown): number | undefined {
+  if (value === undefined || (typeof value === 'string' && value.trim() === '')) return undefined
+  const timeoutMs = typeof value === 'number' || typeof value === 'string' ? Number(value) : Number.NaN
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new Error('Invalid DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: expected an integer between 1 and 2147483647.')
+  }
+  return timeoutMs
+}
+
 export function resolveTiming(env: Env): TimingConfig {
   const heartbeatIntervalMs = normalize(env.DSH_SERVER_HEARTBEAT_INTERVAL_MS, HEARTBEAT_INTERVAL)
   const minimum = heartbeatIntervalMs * DISCONNECT_MIN_FACTOR
@@ -47,6 +57,7 @@ export function resolveTiming(env: Env): TimingConfig {
     helloTimeoutMs: normalize(env.DSH_SERVER_HELLO_TIMEOUT_MS, HELLO_TIMEOUT),
     heartbeatIntervalMs,
     heartbeatDisconnectMs,
+    webrtcFallbackTimeoutMs: parseWebrtcFallbackTimeoutMs(env.DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS),
   }
 }
 

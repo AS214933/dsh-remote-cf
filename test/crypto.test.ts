@@ -10,7 +10,7 @@ import {
   coturnCredential, randomToken, sha256Hex, signSession, timingSafeEqualBytes,
   verifySession, fromBase64Url, toBase64Url,
 } from '../src/crypto.js'
-import { DEFAULT_LOCKOUT, RATE_LIMITS, resolveTiming, resolveTurn } from '../src/config.js'
+import { DEFAULT_LOCKOUT, RATE_LIMITS, parseWebrtcFallbackTimeoutMs, resolveTiming, resolveTurn } from '../src/config.js'
 import type { Env } from '../src/env.js'
 
 const SECRET = 'test-session-secret'
@@ -145,6 +145,22 @@ describe('resolveTiming', () => {
       DSH_SERVER_HEARTBEAT_DISCONNECT_MS: '30000',
     }))
     expect(timing.heartbeatDisconnectMs).toBe(75_000)
+  })
+})
+
+describe('parseWebrtcFallbackTimeoutMs', () => {
+  it('leaves an unset or blank value on the negotiated defaults', () => {
+    expect(parseWebrtcFallbackTimeoutMs(undefined)).toBeUndefined()
+    expect(parseWebrtcFallbackTimeoutMs(' \t ')).toBeUndefined()
+    expect(resolveTiming(env()).webrtcFallbackTimeoutMs).toBeUndefined()
+  })
+
+  it.each([['1', 1], [' 8000 ', 8000], [8000, 8000], ['2147483647', 2_147_483_647]] as const)('accepts %s ms', (value, expected) => {
+    expect(resolveTiming(env({ DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: value })).webrtcFallbackTimeoutMs).toBe(expected)
+  })
+
+  it.each(['0', '-1', '1.5', '2147483648', 'NaN', 'Infinity', 'invalid'])('rejects %s', value => {
+    expect(() => parseWebrtcFallbackTimeoutMs(value)).toThrow('Invalid DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS')
   })
 })
 

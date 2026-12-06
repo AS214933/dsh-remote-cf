@@ -41,7 +41,7 @@ function peer(id: string, role: 'host' | 'client', extra: Record<string, unknown
   return new Socket({ state: 'authenticated', tenantId: TENANT, deviceId: id, role, capabilities: CAPS,
     version: '0.6.3', lastPong: Date.now(), connectedAt: Date.now(), sessionId: `session-${id}`, ...extra })
 }
-function fixture(sockets = [peer(HOST, 'host'), peer(CLIENT, 'client')]) {
+function fixture(sockets = [peer(HOST, 'host'), peer(CLIENT, 'client')], overrides: Partial<Env> = {}) {
   let alarm: number | null = null
   const devices = new Map([HOST, CLIENT, CLIENT_B].map(id => [id, {
     tenant_id: TENANT, device_id: id, role: id === HOST ? 'host' : 'client', revoked: 0,
@@ -53,7 +53,7 @@ function fixture(sockets = [peer(HOST, 'host'), peer(CLIENT, 'client')]) {
     deleteAlarm: vi.fn(async () => { alarm = null }) }
   const tasks: Promise<unknown>[] = []
   const state = { storage, getWebSockets: () => sockets, waitUntil: (task: Promise<unknown>) => { tasks.push(task) } }
-  const env = { TURN_KEY_ID: 'key', TURN_KEY_API_TOKEN: 'test', DSH_SERVER_ACCOUNT: 'owner@example.com' } as Env
+  const env = { TURN_KEY_ID: 'key', TURN_KEY_API_TOKEN: 'test', DSH_SERVER_ACCOUNT: 'owner@example.com', ...overrides } as Env
   const wake = () => new Gateway(state as unknown as DurableObjectState, env)
   const message = (gateway: Gateway, socket: Socket, type: Parameters<typeof createControlFrame>[0], payload: Record<string, unknown>) =>
     gateway.webSocketMessage(socket as unknown as WebSocket, JSON.stringify(createControlFrame(type, payload)))
@@ -84,6 +84,24 @@ beforeEach(() => {
   vi.spyOn(console, 'info').mockImplementation(() => {})
 })
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
+
+describe('WebRTC fallback timeout advertised by the Gateway', () => {
+  it.each([
+    { turn: '', override: '', capabilities: CAPS, enabled: true, ms: 3_000 },
+    { turn: 'test', override: '', capabilities: CAPS, enabled: true, ms: 12_000 },
+    { turn: '', override: '8000', capabilities: CAPS, enabled: true, ms: 8_000 },
+    { turn: 'test', override: '8000', capabilities: CAPS, enabled: true, ms: 8_000 },
+    { turn: '', override: '', capabilities: ['transport.relay'], enabled: false, ms: 12_000 },
+    { turn: '', override: '8000', capabilities: ['transport.relay'], enabled: false, ms: 8_000 },
+  ])('advertises $ms ms with TURN="$turn", override="$override" and WebRTC=$enabled', async ({ turn, override, capabilities, enabled, ms }) => {
+    const socket = new Socket({ state: 'awaiting_hello', helloDeadline: Date.now() + 5000 })
+    const f = fixture([socket], { TURN_KEY_API_TOKEN: turn, DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS: override })
+    await f.message(f.wake(), socket, 'hello', { deviceId: CLIENT, role: 'client', accessToken: 'test', protocols: [1], capabilities })
+    expect(socket.frames.at(-1)).toMatchObject({ type: 'hello.ack', payload: {
+      webrtcEnabled: enabled, webrtcFallbackTimeoutMs: ms,
+    } })
+  })
+})
 
 describe('Gateway hibernation and replacement lifecycle', () => {
   it('refuses tenantless authenticated snapshots rather than assigning legacy ownership', async () => {

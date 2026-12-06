@@ -140,6 +140,7 @@ npm run deploy -- --config wrangler.build.local.jsonc
 | `DSH_SERVER_PASSWORD_LOGIN` | 仅OIDC时设置`disabled` |
 | `LOGTO_ENDPOINT` / `LOGTO_CLIENT_ID` | 使用OIDC时设置；tenant根地址无`/oidc` |
 | `DSH_SERVER_ALLOW_CONCURRENT_HOSTS` | 可选并发Host策略 |
+| `DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS` | 可选的 `hello.ack` 回退提示（毫秒，1–2147483647）；空值保留原默认 |
 | `DSH_SERVER_OIDC_ADMISSION` / `OAUTH_ALLOWED_ACCOUNTS` | 默认允许列表或显式`application`；后者依赖Logto应用访问策略，不检查角色 |
 | `DSH_SERVER_MAX_TENANTS` | 未设置／空值／`0`默认不设账号记录数量上限；可选安全正整数上限；非法值503拒绝，非资源保证 |
 | `DSH_SERVER_LEGACY_OWNER_ISSUER` / `DSH_SERVER_LEGACY_OWNER_SUBJECT` | 私有所有者精确身份固定；不要提交或公开 |
@@ -168,7 +169,14 @@ Build部署API Token权限按目标账户／Worker／域名最小化，不要将
 Build日志必须保持私有且限制访问，不要直接贴到公共issue。query脱敏不覆盖构建日志。
 配置不会进入Git，但这不等于不会进入Cloudflare受控日志。
 
-当前仓库已提供生成器和离线测试；**尚未替任何账户安装GitHub App或接通自动部署**。
+### Workers Builds 检查失败时
+
+GitHub 的 `Workers Builds: …` 检查来自 Cloudflare，不是 GitHub Actions，也不是线上健康检查。点 **Details** 到 Cloudflare 的构建记录，找第一条错误；一次 Wrangler 手工部署成功也不会重写这条检查的结果。
+
+- 如果在装依赖或跑测试时失败，先核对 Cloudflare 构建的 Node 版本符合 `package.json`、根目录确实是仓库根，再用相同提交和锁文件重跑。
+- 如果看到 `Missing private build setting`，核对的是 **Build Variables and Secrets**，不是运行时变量；不要把运行时 Secret 值提交到仓库来解决。
+- 如果失败在 Worker 名称、account 或部署授权检查，确认 Deploy command 指向生成的私有配置且与 Git 已连接的 Worker 一致。公开模板不是生产配置。不应关闭 Cloudflare 的目标校验来让构建通过。
+- 无权限读日志时，只能确认 Cloudflare 报失败；本地测试、`--dry-run` 和生产 `/healthz` 不能证明上一次构建的失败原因。
 
 官方指南：[GitHub integration](https://developers.cloudflare.com/workers/ci-cd/builds/git-integration/github-integration/)、
 [Build configuration](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/)、

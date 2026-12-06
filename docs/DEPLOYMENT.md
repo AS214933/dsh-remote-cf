@@ -54,6 +54,8 @@ npx wrangler whoami
 
 Named copies such as `wrangler.staging.local.jsonc` are ignored too. Verify the exact path; ignore rules do not protect already tracked or force-added files.
 
+Optional `DSH_SERVER_WEBRTC_FALLBACK_TIMEOUT_MS` in `vars` overrides the timeout hint sent in `hello.ack`. Leave it unset or blank to keep 3,000 ms for WebRTC without TURN and 12,000 ms otherwise. Values must be integers between 1 and 2,147,483,647 ms; invalid values are configuration errors. This does not enable WebRTC/TURN, change the link's server-side deadline or override a client's own limits. An excessively long timeout can delay Relay fallback.
+
 ## 2. Required runtime Secrets
 
 Use interactive prompts, not real secrets in arguments, plain vars, issue reports or transcripts:
