@@ -134,6 +134,19 @@ try {
   assert.deepEqual(bList.items.map(d => d.name).sort(), ['b-client', 'b-host', 'b-only-host'])
   assert.notEqual(aList.items[0].membershipId, bList.items[0].membershipId)
   assert.ok(aList.items.every(d => d.membershipId === aList.items[0].membershipId))
+  const claimId = '00000000-0000-4000-8000-000000000004'
+  const claimKey = randomBytes(32).toString('base64url')
+  const claim = (token, deviceId, role, identityKey, status) => json('/api/v1/devices/register-owned-role', token, 'POST',
+    { v: 1, device: { deviceId, role, identityKey, name: 'claimed host', platform: 'test', clientVersion: '0.6.3' } }, status)
+  await claim(aClient.accessToken, sharedHost, 'host', aHost.identityKey, 409)
+  await claim(aClient.accessToken, claimId, 'client', claimKey, 409)
+  await claim(aClient.accessToken, claimId, 'host', aClient.identityKey, 409)
+  await claim(aClient.accessToken, claimId, 'host', aHost.identityKey, 409)
+  const claimed = await claim(aClient.accessToken, claimId, 'host', claimKey, 200)
+  assert.equal((await json('/api/v1/me', claimed.accessToken)).deviceId, claimId)
+  await json(`/api/v1/devices/${claimId}`, bClient.accessToken, 'GET', undefined, 404)
+  await json(`/api/v1/account/devices/${claimId}`, a.token, 'DELETE')
+  console.log('PASS: real workerd current Host claim is create-only, opposite-role, unique-key and tenant-scoped')
   const descriptorA = await json(`/api/v1/devices/${sharedHost}?tenantId=${b.tenantId}`, aClient.accessToken)
   const descriptorB = await json(`/api/v1/devices/${sharedHost}`, bClient.accessToken)
   assert.equal(descriptorA.identityKey, aHost.identityKey); assert.equal(descriptorA.name, 'a-host')
@@ -142,6 +155,22 @@ try {
   await json(`/api/v1/account/devices/${bOnly}`, a.token, 'DELETE', undefined, 404)
   assert.equal((await json(`/api/v1/devices/${bOnly}`, bClient.accessToken)).name, 'b-only-host')
   const ah = await connect(aHost), ac = await connect(aClient), bh = await connect(bHost), bc = await connect(bClient)
+  // Latest plugin direct attempt preferences; this Gateway does not advertise
+  // independent control sockets. An upstream client will stay sequential even
+  // if a Host sends fields reserved for the Gateway.
+  ac.send('connect.request', { hostDeviceId: sharedHost, preferredTransports: ['lan', 'p2p', 'relay'] })
+  const direct = (await ah.next('connect.incoming')).payload
+  assert.deepEqual(direct.preferredTransports, ['p2p', 'relay'])
+  ah.send('connect.accepted', { connectionId: direct.connectionId, parallelConnections: true, webrtcFallbackTimeoutMs: 1 })
+  assert.deepEqual((await ac.next('connect.accepted')).payload, { connectionId: direct.connectionId })
+  ac.send('connect.request', { hostDeviceId: sharedHost, preferredTransports: ['relay'] })
+  const sequential = (await ah.next('connect.incoming')).payload
+  assert.deepEqual(sequential.preferredTransports, ['relay'])
+  assert.ok(sequential.connectionId !== direct.connectionId)
+  await ah.next('error'); await ac.next('error')
+  ah.send('connect.rejected', { connectionId: sequential.connectionId, code: 'CONNECTION_FAILED', message: 'fixture' })
+  await ac.next('connect.rejected')
+  console.log('PASS: current plugin request vectors keep direct and sequential Relay negotiation compatible')
   ac.send('connect.request', { hostDeviceId: bOnly, preferredTransports: ['relay'] })
   assert.equal((await ac.next('error')).payload.code, 'HOST_OFFLINE')
   const aLink = await createLink(ah, ac), bLink = await createLink(bh, bc)

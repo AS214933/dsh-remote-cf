@@ -34,9 +34,10 @@ vi.mock('../src/store.js', () => ({
       this.storage.tokens.set(pair.refreshDigest, { tenant_id: tenant, device_id: id, kind: 'refresh', expires_at: pair.refreshExpiresAt, used: 0 })
     }
     registerWithTokens(tenant: string, input: Record<string, unknown>, pair: Pair) {
-      this.upsertDevice(tenant, input)
+      const result = this.upsertDevice(tenant, input)
       this.deleteTokensFor(tenant, String(input.device_id))
       this.insertPair(tenant, String(input.device_id), pair)
+      return result
     }
     rotateRefresh(digest: string, tenant: string, id: string, nonce: string, pair: Pair) {
       const row = this.storage.tokens.get(digest)!
@@ -133,6 +134,29 @@ describe('Gateway tenant isolation', () => {
     expect(newer.ok).toBe(true)
     if (newer.ok) expect((await gateway.authenticateDevice(newer.value.accessToken)).ok).toBe(true)
     expect((await gateway.authenticateDevice(`tenant-b-${CLIENT}`)).ok).toBe(true)
+  })
+
+  it('rechecks owned-role authority after asynchronous credential generation', async () => {
+    const f = await fixture(), gateway = f.wake(), original = crypto.subtle.digest.bind(crypto.subtle)
+    let release!: () => void
+    const paused = new Promise<void>(resolve => { release = resolve })
+    let notify!: () => void
+    const started = new Promise<void>(resolve => { notify = resolve })
+    let blockNext = true
+    vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (algorithm, data) => {
+      if (blockNext) { blockNext = false; notify(); await paused }
+      return original(algorithm, data)
+    })
+    const authority = `tenant-a-${CLIENT}`
+    const input = { deviceId: HOST_ONLY_B, role: 'host' as const, name: 'new host', platform: 'test',
+      identityKey: 'b'.repeat(42) + 'A', clientVersion: '0.6.3' }
+    const issuing = gateway.registerDevice('tenant-a', input, authority)
+    await started
+    await gateway.revokeDevice('tenant-a', CLIENT)
+    release()
+    expect(await issuing).toMatchObject({ ok: false, code: 'AUTH_INVALID' })
+    expect(await gateway.getDevice('tenant-a', HOST_ONLY_B)).toBeNull()
+    expect(await gateway.getDevice('tenant-b', HOST_ONLY_B)).not.toBeNull()
   })
 
   it('recovers exactly one committed refresh under concurrent retries and stops at the next rotation', async () => {

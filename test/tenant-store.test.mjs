@@ -288,6 +288,11 @@ describe('tenant-scoped devices and tokens', () => {
     for (const tenant of [a, b]) store.upsertDevice(tenant.tenantId, device())
     const expiry = Date.now() + 60_000
     store.insertToken('previous', a.tenantId, 'same-device', 'refresh', expiry)
+    for (const tenant of [a, b]) {
+      const digest = `spent-${tenant.tenantId}`
+      store.insertToken(digest, tenant.tenantId, 'same-device', 'refresh', expiry)
+      store.markTokenUsed(digest, { nonce: 'older', accessExpiresAt: expiry, refreshExpiresAt: expiry })
+    }
     store.insertToken('access', a.tenantId, 'same-device', 'access', expiry)
     store.insertToken('other-tenant', b.tenantId, 'same-device', 'access', expiry)
     const pair = { accessDigest: 'new-access', refreshDigest: 'new-refresh', accessExpiresAt: expiry, refreshExpiresAt: expiry }
@@ -297,11 +302,14 @@ describe('tenant-scoped devices and tokens', () => {
     expect(store.findToken('access')).not.toBeNull()
     expect(store.findToken('new-access')).toBeNull()
     expect(store.findToken('new-refresh')).toBeNull()
+    expect(store.findToken(`spent-${a.tenantId}`)?.recovery_nonce).toBe('older')
     inject = false
     store.rotateRefresh('previous', a.tenantId, 'same-device', 'synthetic-nonce', pair)
     expect(store.findToken('previous')).toMatchObject({ used: 1, recovery_nonce: 'synthetic-nonce' })
     expect(store.findToken('new-refresh')).toMatchObject({ used: 0, tenant_id: a.tenantId })
     expect(store.findToken('other-tenant')).not.toBeNull()
+    expect(store.findToken(`spent-${a.tenantId}`)).toBeNull()
+    expect(store.findToken(`spent-${b.tenantId}`)?.recovery_nonce).toBe('older')
   })
 
   it('enforces per-tenant device limits without consuming another tenant capacity', () => {
