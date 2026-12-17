@@ -682,7 +682,10 @@ export class Gateway extends DurableObject<Env> {
     this.saveLink(link)
     console.warn('link stage', { linkId: link.id, stage: link.stage, transports: link.preferredTransports,
       elapsedMs: Date.now() - link.created })
-    if (clientSocket !== undefined) this.send(clientSocket, frame)
+    // Current clients start independent direct/TURN attempts only when the
+    // Gateway advertises parallelConnections. This port has one control
+    // socket per client; never forward a host-supplied negotiation hint.
+    if (clientSocket !== undefined) this.send(clientSocket, createControlFrame('connect.accepted', { connectionId }))
     // Both endpoints are now authorized. Mint in parallel, before the client
     // creates its offer, so the Host's later lookup does not add another mint
     // round trip. Do not await this or gate signaling/hibernation on a timer.
@@ -740,17 +743,25 @@ export class Gateway extends DurableObject<Env> {
     // with one device at a time.
     const hostVersion = hostAttachment.version ?? hostDevice.client_version
     const concurrentAllowed = this.env.DSH_SERVER_ALLOW_CONCURRENT_HOSTS === '1' || modernHost(hostVersion)
-    for (const old of [...this.links.values()]) {
+    const replaced: Link[] = []
+    let globalSurvivors = 0, tenantSurvivors = 0
+    for (const old of this.links.values()) {
       if (old.tenantId === attachment.tenantId && (old.client === attachment.deviceId || (old.host === request.hostDeviceId && !concurrentAllowed))) {
-        console.warn('dropping link for a new connection', {
-          linkId: old.id, host: old.host, client: old.client,
-          reason: old.client === attachment.deviceId ? 'same client' : 'legacy host, one link only',
-          hostVersion,
-        })
-        this.dropLink(old, 'CONNECTION_REPLACED')
+        replaced.push(old)
+      } else {
+        globalSurvivors++
+        if (old.tenantId === attachment.tenantId) tenantSurvivors++
       }
     }
-    if (this.links.size >= MAX_LINKS || [...this.links.values()].filter(link => link.tenantId === attachment.tenantId).length >= MAX_TENANT_LINKS) throw new ProtocolError('RATE_LIMITED')
+    if (globalSurvivors >= MAX_LINKS || tenantSurvivors >= MAX_TENANT_LINKS) throw new ProtocolError('RATE_LIMITED')
+    for (const old of replaced) {
+      console.warn('dropping link for a new connection', {
+        linkId: old.id, host: old.host, client: old.client,
+        reason: old.client === attachment.deviceId ? 'same client' : 'legacy host, one link only',
+        hostVersion,
+      })
+      this.dropLink(old, 'CONNECTION_REPLACED')
+    }
 
     const link: Link = {
       tenantId: attachment.tenantId,
@@ -1035,7 +1046,7 @@ export class Gateway extends DurableObject<Env> {
   async registerDevice(tenantId: string, input: {
     deviceId: string; role: 'host' | 'client'; name: string; platform: string
     identityKey: string; clientVersion: string; harnessVersion?: string
-  }): Promise<Result<DeviceCredentials>> {
+  }, claimAccessToken?: string): Promise<Result<DeviceCredentials>> {
     const key = peerKey(tenantId, input.deviceId)
     let epoch: symbol | undefined
     try {
@@ -1043,13 +1054,26 @@ export class Gateway extends DurableObject<Env> {
       epoch = Symbol()
       this.credentialEpoch.set(key, epoch)
       const pair = { accessToken: randomToken(), refreshToken: randomToken() }
-      const digests = await this.pairDigests(pair)
+      const [digests, claimDigest] = await Promise.all([
+        this.pairDigests(pair),
+        claimAccessToken === undefined ? undefined : sha256Hex(claimAccessToken),
+      ])
       if (this.credentialEpoch.get(key) !== epoch) return err('AUTH_INVALID', 401)
       const now = Date.now(), accessExpiresAt = now + LIMITS.accessTokenMs, refreshExpiresAt = now + LIMITS.refreshTokenMs
-      this.store.registerWithTokens(tenantId, {
+      // Recheck the source after all asynchronous work. The write below is
+      // synchronous, so a revoke/refresh cannot race this authorization.
+      if (claimDigest !== undefined) {
+        const source = this.authenticateDigest(claimDigest)
+        if (!source.ok) return source
+        if (source.value.tenantId !== tenantId) return err('AUTH_INVALID', 401)
+        if (source.value.deviceId === input.deviceId || source.value.role === input.role
+          || source.value.identityKey === input.identityKey) return err('INVALID_MESSAGE', 409)
+      }
+      const { created } = this.store.registerWithTokens(tenantId, {
         device_id: input.deviceId, role: input.role, name: input.name, platform: input.platform,
         identity_key: input.identityKey, client_version: input.clientVersion, harness_version: input.harnessVersion ?? null,
-      }, { ...digests, accessExpiresAt, refreshExpiresAt })
+      }, { ...digests, accessExpiresAt, refreshExpiresAt }, claimDigest === undefined)
+      if (!created) this.dropPeer(tenantId, input.deviceId, 'AUTH_INVALID')
       this.turnCredentials.forget(key)
       return ok({ ...pair, accessTokenExpiresAt: accessExpiresAt, refreshTokenExpiresAt: refreshExpiresAt })
     } catch (error) { return fromThrown(error) }

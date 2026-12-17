@@ -348,20 +348,13 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     return registerDevice(request, env, principal.tenantId)
   }
 
-  // Claim a Host device with an already-authorized device credential.
-  //
-  // The plugin's flow: sign in as a client, then let the local Host adopt the same
-  // account. It sends the **client's device access token** as the authority — not the
-  // web session — because in the desktop app there is no browser session at all.
-  //
-  // That is the correct authority for this operation even so: the token authenticates
-  // a device that has already proven the account password, and single-account means
-  // any device of this deployment belongs to the same owner. The token is required,
-  // so an unauthenticated caller cannot mint devices, and the newly registered Host
-  // is a separate device with its own key pair and credentials.
+  // A paired device may claim a new opposite-role device within its own
+  // tenant. Pass its bearer to the Gateway to recheck at commit time.
   if (method === 'POST' && path === '/api/v1/devices/register-owned-role') {
+    const accessToken = bearer(request)
+    if (accessToken === null) throw new ApiError('AUTH_REQUIRED', 401)
     const authorizing = await requireDevice(request, env)
-    return registerDevice(request, env, authorizing.tenantId)
+    return registerDevice(request, env, authorizing.tenantId, accessToken)
   }
 
   if (method === 'POST' && path === '/api/v1/auth/refresh') {
@@ -679,17 +672,12 @@ function cookieHeader(env: Env, value: string, maxAgeSeconds: number): string {
 // devices
 // ---------------------------------------------------------------------------
 
-/**
- * Register or re-authorize one device.
- *
- * `claim` is present only on the register-owned-role path. Single-account means the
- * owner is always this deployment's account, but the claimed device is recorded so a
- * later audit can tell which client brought a Host online.
- */
+/** Register or re-authorize one device; device-authorized claims are create-only. */
 async function registerDevice(
   request: Request,
   env: Env,
   tenantId: string,
+  claimAccessToken?: string,
 ): Promise<Response> {
   const body = await readJson(request)
   if (body.v !== 1) throw new ApiError('UNSUPPORTED_VERSION', 400)
@@ -715,7 +703,7 @@ async function registerDevice(
   const issued = await callGateway<Result<TokenPair>>(env, 'registerDevice', [tenantId, {
     deviceId, role, name, platform, identityKey, clientVersion,
     ...(typeof harnessVersion === 'string' ? { harnessVersion } : {}),
-  }])
+  }, ...(claimAccessToken === undefined ? [] : [claimAccessToken])])
   if (!issued.ok) throw new ApiError(issued.code, issued.status)
   return Response.json(issued.value, { headers: { 'Cache-Control': 'no-store' } })
 }

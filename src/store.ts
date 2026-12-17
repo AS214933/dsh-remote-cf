@@ -101,7 +101,7 @@ export const LIMITS = {
   // Revoking frees an active slot, but keep a separate bound for persistent identity tombstones.
   deviceRecords: 1024,
   tokens: 1024,
-  /** Thirty-day replay markers are separately bounded; never evict a live marker to permit unsafe reuse. */
+  /** Tenant-wide guard, including pre-compaction refresh rows. */
   refreshTombstones: 50_000,
   accessTokenMs: 60 * 60_000,
   refreshTokenMs: 30 * 86400_000,
@@ -424,13 +424,22 @@ export class Store {
     this.insertToken(pair.refreshDigest, tenantId, deviceId, 'refresh', pair.refreshExpiresAt)
   }
 
-  registerWithTokens(tenantId: string, device: DeviceInput, pair: TokenPairDigests): void {
-    this.storage.transactionSync(() => {
+  registerWithTokens(tenantId: string, device: DeviceInput, pair: TokenPairDigests, allowExisting = true): { created: boolean } {
+    return this.storage.transactionSync(() => {
       this.purgeExpiredTokens()
+      const existing = this.getDevice(tenantId, device.device_id)
+      if (existing?.revoked) throw new StoreError('DEVICE_REVOKED', 403)
+      if (existing && !allowExisting) throw new StoreError('INVALID_MESSAGE', 409)
+      const duplicateKey = this.sql.exec(
+        'SELECT 1 FROM devices WHERE tenant_id = ? AND identity_key = ? AND device_id <> ? LIMIT 1',
+        tenantId, device.identity_key, device.device_id,
+      ).toArray().length !== 0
+      if (duplicateKey) throw new StoreError(allowExisting ? 'PEER_IDENTITY_MISMATCH' : 'INVALID_MESSAGE', 409)
       const { created } = this.upsertDevice(tenantId, device)
       this.deleteTokensFor(tenantId, device.device_id)
       this.insertPair(tenantId, device.device_id, pair)
       if (created) this.touchDevice(tenantId, device.device_id)
+      return { created }
     })
   }
 
@@ -442,6 +451,12 @@ export class Store {
         || previous.kind !== 'refresh' || previous.used !== 0) throw new StoreError('AUTH_INVALID', 401)
       if (previous.expires_at <= Date.now()) throw new StoreError('TOKEN_EXPIRED', 401)
       this.purgeExpiredTokens()
+      // Rotation leaves just one live refresh for this device. All previously
+      // consumed tokens are now too old to recover (unknown digests still fail
+      // closed). Reclaim only this device's older rows, inside the transaction
+      // so failure never loses the preceding recovery response.
+      this.sql.exec("DELETE FROM tokens WHERE tenant_id = ? AND device_id = ? AND kind = 'refresh' AND used <> 0",
+        tenantId, deviceId)
       this.markTokenUsed(digest, { nonce, accessExpiresAt: pair.accessExpiresAt, refreshExpiresAt: pair.refreshExpiresAt })
       this.deleteTokensFor(tenantId, deviceId, true)
       this.insertPair(tenantId, deviceId, pair)
